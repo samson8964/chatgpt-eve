@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 
 from v4.engine import Order, Policy
+from v4.market_capital_policy import MARKET_CAPITAL_POLICY, eligible_market_lot, tier_metadata
 from v4.market_execution import gross_depth_upper_bound
 from v4.npc_station_catalog import load_catalog
 from v4.source_freshness_audit import latest_run
@@ -166,9 +167,20 @@ def _mail_safety_match(row):
         source=int(row.get("source_location"))
     except (TypeError,ValueError,OverflowError):
         return False
+    tiered = row.get("market_capital_policy") == MARKET_CAPITAL_POLICY
+    if tiered:
+        try:
+            if (row.get("matched_depth_units") != qty
+                    or not eligible_market_lot(net, roi, cost, float(row.get("density")), stress)
+                    or any(row.get(k) != v for k,v in tier_metadata(cost).items())):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    elif row.get("market_capital_policy") is not None:
+        return False
     return (source!=JITA and source>0 and qty>0 and
             all(math.isfinite(v) for v in (net,roi,stress,cost,sell_vwap,buy_vwap,paid,gross))
-            and net>0 and roi>0 and stress>FLOOR and cost>0
+            and net>0 and roi>0 and (tiered or stress>FLOOR) and cost>0
             and sell_vwap>0 and buy_vwap>0
             and math.isclose(qty*sell_vwap,paid,rel_tol=1e-9)
             and math.isclose(qty*buy_vwap,gross,rel_tol=1e-9))
@@ -210,6 +222,9 @@ def deep_to_mail(folder:Path, deep:dict):
                 origins[str(p.get("source_location"))]+=1
     return {
         "market_deep_proofs":proofs,
+        "market_capital_policy":deep.get("market_capital_policy"),
+        "market_prefilter_min_gross_isk":deep.get("market_prefilter_min_gross_isk"),
+        "global_comparison_floor_isk":FLOOR,
         "expected_deep_proofs":deep.get("market_proofs_examined"),
         "deep_proof_count_matches":proofs==int(deep.get("market_proofs_examined",-1)),
         "model_candidates":models,

@@ -15,6 +15,8 @@ from pathlib import Path
 
 from v4.contract_review import make_review as contract_review
 from v4.engine import Policy
+from v4.market_capital_policy import (MARKET_CAPITAL_POLICY, eligible_market_lot,
+                                      tier_metadata)
 from v4.ship_alert_exclusions import load_policy_for_run, POLICY_NAME
 from v4.mail_volume import market_volume, market_label, contract_label, credited_volume_breakdown
 from v4.discovery_history import first_seen, order_by_discovery
@@ -24,7 +26,8 @@ from v4.structure_registry import STATIONS as APPROVED_STRUCTURES, LANE_TO_LABEL
 JITA = 60003760
 WORKER = "https://eve-contract-opener.99617224.workers.dev"
 MAX_EACH = 10
-# Approved mail rule: net profit >= 50m, ROI > 10%, descending profit.
+# Contract and BPC mail rule remains net profit >= 50m, ROI > 10%.
+# Market snapshots with the capital-tier marker use their own shared gate.
 # ROI and risk may be displayed, but never secretly reweight the ranking.
 def research_mail_eligible(lead: dict) -> bool:
     profit = _amount(lead.get("net_profit_snapshot"))
@@ -137,6 +140,10 @@ def make_review(root: Path, *, limit_each: int = MAX_EACH) -> dict:
         raise RuntimeError("UNIFIED_REVIEW_REQUIRES_FRESH_JITA_MARKET_SCAN")
     if report.get("market_execution_basis") != "OPTIMIZED_MATCHED_QUANTITY_AND_VWAP":
         raise RuntimeError("UNIFIED_REVIEW_REQUIRES_DEPTH_VWAP_MARKET_SCAN")
+    market_policy_version = report.get("market_capital_policy")
+    if market_policy_version not in (None, MARKET_CAPITAL_POLICY):
+        raise RuntimeError("UNKNOWN_MARKET_CAPITAL_POLICY")
+    tiered_market = market_policy_version == MARKET_CAPITAL_POLICY
     if review.get("contract_pricing_basis") not in (
             "JITA_4_4_BUY_DEPTH_SNAPSHOT",
             "JITA_4_4_REGULAR_REFERENCE_NO_BUY_DEPTH_GATE",
@@ -221,6 +228,8 @@ def make_review(root: Path, *, limit_each: int = MAX_EACH) -> dict:
             rejected[str(row.get("reason") or "UNSPECIFIED")] += 1
             if row.get("status") == "MAIL":
                 raise RuntimeError("UNVERIFIED_FORMAL_MARKET_MAIL_FORBIDDEN")
+            if row.get("market_capital_policy") != market_policy_version:
+                raise RuntimeError("MARKET_POLICY_PROOF_VERSION_MISMATCH")
             if (row.get("valuation_location_id") != JITA or
                     row.get("valuation_basis") != "JITA_4_4_BUY_DEPTH_SNAPSHOT_NOT_LIVE" or
                     row.get("destination_location") != JITA or
@@ -242,10 +251,18 @@ def make_review(root: Path, *, limit_each: int = MAX_EACH) -> dict:
             jita_vwap = _amount(row.get("jita_vwap_isk_per_unit"))
             if (profit is None or roi is None or stress is None or capital is None or
                     source_vwap is None or jita_vwap is None or
-                    profit < Policy().profit_floor or roi <= Policy().min_roi or
-                    stress <= Policy().profit_floor or capital <= 0 or
-                    source_vwap <= 0 or jita_vwap <= 0 or
+                    capital <= 0 or source_vwap <= 0 or jita_vwap <= 0 or
                     row.get("quantity_optimized") is not True):
+                continue
+            if tiered_market:
+                density = _amount(row.get("density"))
+                if (row.get("status") != "WATCH"
+                        or row.get("matched_depth_units") != quantity
+                        or not eligible_market_lot(profit, roi, capital, density, stress)
+                        or any(row.get(k) != v for k, v in tier_metadata(capital).items())):
+                    continue
+            elif (profit < Policy().profit_floor or roi <= Policy().min_roi
+                  or stress <= Policy().profit_floor):
                 continue
             # Cross-check the quoted VWAP against the actual proof cash flows.
             if (not math.isclose(source_vwap*quantity,
@@ -260,6 +277,7 @@ def make_review(root: Path, *, limit_each: int = MAX_EACH) -> dict:
                 "source_location":source, "destination_location":JITA,
                 "net_profit_snapshot":profit,"roi_snapshot":roi,
                 "stress_profit_snapshot":stress,
+                **(tier_metadata(capital) if tiered_market else {}),
                 "capital":capital,"haul_estimate":_amount(row.get("haul_isk")),
                 "purchase_total":_amount(row.get("executed_sell_cost")),
                 "gross_sale":_amount(row.get("executed_jita_buy_gross")),
@@ -278,7 +296,10 @@ def make_review(root: Path, *, limit_each: int = MAX_EACH) -> dict:
     seen = first_seen(root, folder.name)
     market = order_by_discovery(market, kind="market", seen=seen,
                                 fallback_run=folder.name)
-    market = [lead for lead in market if research_mail_eligible(lead)]
+    # The marked market rows already passed the shared capital-tier gate.
+    # Do NOT reapply the legacy contract/BPC economics to them.
+    if not tiered_market:
+        market = [lead for lead in market if research_mail_eligible(lead)]
     market.sort(key=research_profit_sort_key)
     all_contracts=review.get("research_leads") or []
     if exclusion is not None:
@@ -305,6 +326,8 @@ def make_review(root: Path, *, limit_each: int = MAX_EACH) -> dict:
         "report_type":"V4_UNIFIED_MARKET_AND_CONTRACT_REVIEW_ONLY",
         "market_pricing_basis":report["market_pricing_basis"],
         "market_execution_basis":report["market_execution_basis"],
+        "market_capital_policy":market_policy_version,
+        "market_prefilter_min_gross_isk":report.get("market_prefilter_min_gross_isk"),
         "market_potential_pairs":int(report.get("market_potential_pairs") or 0),
         "market_proofs_examined":examined,
         "market_rejection_reasons":dict(rejected.most_common(8)),
