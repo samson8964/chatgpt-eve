@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from v4.market_execution import candidate_quantities
+from v4.market_capital_policy import (MARKET_CAPITAL_POLICY, eligible_market_lot,
+                                      crossing_margins, tier_metadata)
 
 
 @dataclass(frozen=True)
@@ -229,7 +231,7 @@ def profitable_trade(asks: Sequence[Order], bids: Sequence[Order], policy: Polic
 def market_proof(asks: Sequence[Order], bids: Sequence[Order], *, source_location: int,
                  destination_location: int, type_id: int, volume_m3: float | None,
                  haul_isk: float | None, policy: Policy = Policy(), allowed: bool = False,
-                 fresh: bool = False, haul_for_units=None) -> dict:
+                 fresh: bool = False, haul_for_units=None, capital_tiers: bool = False) -> dict:
     """Select best gate-passing executable lot, using the same quantity both sides.
 
     Source asks remain fixed in stress; the best Jita buy order is removed.
@@ -243,6 +245,8 @@ def market_proof(asks: Sequence[Order], bids: Sequence[Order], *, source_locatio
                 destination=destination_location, type_id=type_id,
                 policy='V4-depth-vwap', status='RESEARCH', reason='',
                 instance=None, profit=None, roi=None, density=None)
+    if capital_tiers:
+        base['market_capital_policy'] = MARKET_CAPITAL_POLICY
     if not allowed:
         return dict(base, reason='SOURCE_OR_ROUTE_UNVERIFIED')
     if not fresh:
@@ -292,12 +296,21 @@ def market_proof(asks: Sequence[Order], bids: Sequence[Order], *, source_locatio
         if not all(math.isfinite(x) for x in (net, cost, roi, density, stress)):
             evaluated[units] = None
             return None
-        margins = (net - policy.profit_floor,
-                   net - policy.min_roi * cost,
-                   net - policy.min_density * units * volume_m3,
-                   stress - policy.profit_floor)
-        # Exit-side stress must still clear the FULL profit floor, strictly.
-        passed = all(x >= 0 for x in margins[:3]) and stress > policy.profit_floor
+        if capital_tiers:
+            if cost <= 0:
+                evaluated[units] = None
+                return None
+            margins = crossing_margins(
+                net, cost, net - policy.min_density * units * volume_m3, stress)
+            passed = eligible_market_lot(net, roi, cost, density, stress,
+                                         min_density=policy.min_density)
+        else:
+            margins = (net - policy.profit_floor,
+                       net - policy.min_roi * cost,
+                       net - policy.min_density * units * volume_m3,
+                       stress - policy.profit_floor)
+            # Legacy callers keep their previous inclusive engine ROI gate.
+            passed = all(x >= 0 for x in margins[:3]) and stress > policy.profit_floor
         result = dict(matched, cost=cost, profit=net, roi=roi, density=density,
                       stress_profit=stress, haul=haul, margins=margins,
                       passed=passed, source_vwap_isk_per_unit=matched['paid']/units,
@@ -310,9 +323,10 @@ def market_proof(asks: Sequence[Order], bids: Sequence[Order], *, source_locatio
     for units in quantities:
         evaluate(units)
 
-    # Within each price-order segment, price*quantity, total haul, ROI and
-    # stress gate margins are affine in quantity. Check adjacent integer
-    # quantities around all constraint crossings, not only entire orders.
+    # Within each order/haul segment, the monetary margins are affine.
+    # In capital-tier mode check ALL tier-specific margins and capital-cut
+    # crossings rather than interpolating a discontinuous selected tier.
+    # Check adjacent integer quantities, not only entire orders.
     for start, stop in zip(quantities, quantities[1:]):
         left, right = evaluate(start), evaluate(stop)
         if not left or not right or stop - start <= 1:
@@ -339,6 +353,8 @@ def market_proof(asks: Sequence[Order], bids: Sequence[Order], *, source_locatio
     identity = stable_id('market', source_location, destination_location, type_id,
                          selected['ask_ids'], selected['bid_ids'], units)
     status = 'MAIL' if selected['passed'] else 'WATCH'
+    if capital_tiers:
+        base.update(tier_metadata(selected['cost']))
     return dict(base, status=status,
                 reason=('FORMAL_GATE_PASSED' if selected['passed']
                         else 'BELOW_GATE_OR_STRESS'),

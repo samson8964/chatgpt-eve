@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 from v4.market_depth import STATIONS
+from v4.market_capital_policy import MARKET_CAPITAL_POLICY, capital_tier
 FLOOR = 50_000_000
 ROI = 0.10
 DENSITY = 2000
@@ -37,6 +38,20 @@ def gates(proof):
     if any(x is None for x in (profit, roi, density, stress)):
         return ["MISSING_NUMERIC_GATE_PROOF"]
     failures = []
+    if proof.get("market_capital_policy") == MARKET_CAPITAL_POLICY:
+        cost = finite(proof.get("cost"))
+        if cost is None or cost <= 0:
+            return ["MISSING_NUMERIC_GATE_PROOF"]
+        _, floor, minimum_roi = capital_tier(cost)
+        if profit < floor:
+            failures.append("NORMAL_NET_BELOW_TIER_FLOOR")
+        if roi <= minimum_roi:
+            failures.append("ROI_NOT_ABOVE_TIER_MINIMUM")
+        if density < DENSITY:
+            failures.append("DENSITY_BELOW_2000_PER_M3")
+        if stress <= floor:
+            failures.append("JITA_BUY_STRESS_NET_NOT_ABOVE_TIER_FLOOR")
+        return failures or ["REASON_CONFLICT_WITH_NUMERIC_GATES"]
     if profit < FLOOR:
         failures.append("NORMAL_NET_BELOW_50M")
     if roi < ROI:
@@ -51,6 +66,8 @@ def concise(proof):
     fields = (
         "type_id", "reason", "model_candidate", "quantity", "profit", "roi",
         "density", "stress_profit", "haul_isk", "cost", "cargo_volume_m3",
+        "market_capital_policy", "market_capital_tier", "market_min_profit_isk",
+        "market_min_roi", "market_stress_floor_isk",
         "source_vwap_isk_per_unit", "jita_vwap_isk_per_unit",
         "ask_order_ids", "bid_order_ids"
     )
@@ -69,6 +86,8 @@ def run_one(folder):
         "run": folder.name,
         "market_execution_basis": meta.get("market_execution_basis"),
         "market_prefilter_basis": meta.get("market_prefilter_basis"),
+        "market_capital_policy": meta.get("market_capital_policy"),
+        "market_prefilter_min_gross_isk": meta.get("market_prefilter_min_gross_isk"),
         "market_potential_pairs_all_stations": meta.get("market_potential_pairs"),
         "structure_health": meta.get("structure_health"),
         "stations": {}
@@ -117,7 +136,8 @@ def run_one(folder):
             reverse=True
         )
         target["normal_gates_pass_but_stress_fails"] = sum(
-            item.get("failed_gates") == ["JITA_BUY_STRESS_NET_NOT_ABOVE_50M"]
+            item.get("failed_gates") in (["JITA_BUY_STRESS_NET_NOT_ABOVE_50M"],
+                                        ["JITA_BUY_STRESS_NET_NOT_ABOVE_TIER_FLOOR"])
             for item in target["rejected"]
         )
     return result
@@ -149,7 +169,8 @@ def main():
         parser.error("No completed V4 proof runs found")
     report = {
         "audit": "READ_ONLY_LOCAL_NO_NETWORK",
-        "policy": {"normal_net_min_isk": FLOOR, "min_roi": ROI,
+        "policy": {"scope": "LEGACY_UNMARKED_RUNS_ONLY; marked runs use tier fields",
+                   "normal_net_min_isk": FLOOR, "min_roi": ROI,
                    "min_density_isk_per_m3": DENSITY,
                    "stressed_net_strictly_above_isk": FLOOR},
         "runs": [run_one(folder) for folder in folders[-args.runs:]]

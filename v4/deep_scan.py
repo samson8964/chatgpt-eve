@@ -27,6 +27,7 @@ from v4.npc_hub_health import from_orders as npc_hub_snapshot
 from v4.contract_station_monitor import station_contract_summary
 from v4.structure_registry import STRUCTURES
 from v4.market_execution import gross_depth_upper_bound
+from v4.market_capital_policy import MARKET_CAPITAL_POLICY, MARKET_PREFILTER_FLOOR
 from v4.sources import market_dataframe, contract_dataframes
 from v4.npc_station_catalog import load_catalog
 from v4.contract_content_policy import CRYSTAL_SHARE_BASIS
@@ -175,7 +176,7 @@ def run(market_path,contract_path,output,api_key=''):
     # This census includes even products excluded by the profit prefilter.
     station_census = station_sell_census(
         markets, locations=STATIONS,
-        jita=JITA, floor=POLICY.profit_floor)
+        jita=JITA, floor=MARKET_PREFILTER_FLOOR)
     # Market cash exit is ALWAYS the Jita 4-4 station's BUY depth, just
     # like contracts; do not value any item at remote stations' local bids.
     # Full raw market inputs remain audited in this run.
@@ -189,7 +190,7 @@ def run(market_path,contract_path,output,api_key=''):
             continue
         # Use matched Jita BUY liquidity on the other side, never local bids.
         # This is a safe ceiling: fees, haul and min-volume can only LOWER it.
-        if gross_depth_upper_bound(asks,bids)>=POLICY.profit_floor:
+        if gross_depth_upper_bound(asks,bids)>=MARKET_PREFILTER_FLOOR:
             potential_pairs.append((source,JITA,typ))
     # Expand CONTRACT source scope only. Keep MARKET approval unchanged.
     # NPC high/low security verified by CCP SDE, never ID-range guesses.
@@ -229,7 +230,7 @@ def run(market_path,contract_path,output,api_key=''):
         proof=market_proof(asks,jita_bids,
             source_location=source,destination_location=JITA,type_id=int(typ),
             volume_m3=unit,haul_isk=None,haul_for_units=haul_for_units,
-            policy=POLICY,allowed=True,fresh=True)
+            policy=POLICY,allowed=True,fresh=True,capital_tiers=True)
         selected=proof.get('quantity') or 0
         cargo_m3=(float(unit)*selected if unit and selected else None)
         proof.update(volume_m3=unit,cargo_volume_m3=cargo_m3,
@@ -411,6 +412,8 @@ def run(market_path,contract_path,output,api_key=''):
        verified_approved_locations=len(approved),market_potential_pairs=len(potential_pairs),
        market_pricing_basis='JITA_4_4_BUY_DEPTH_SNAPSHOT',
        market_prefilter_basis='TWO_SIDED_MATCHED_DEPTH_GROSS_MARGIN_BEFORE_FEES',
+       market_capital_policy=MARKET_CAPITAL_POLICY,
+       market_prefilter_min_gross_isk=MARKET_PREFILTER_FLOOR,
        market_execution_basis='OPTIMIZED_MATCHED_QUANTITY_AND_VWAP',
        market_station_sell_census=station_census,
        npc_trade_hub_health=npc_trade_hub_health,
