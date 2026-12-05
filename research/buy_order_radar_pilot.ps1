@@ -24,7 +24,7 @@ try {
     $capture = Join-Path $pilot 'buy_order_radar_m1_capture.py'
     $stdout = Join-Path $logDir ((Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
     # Separate stderr and stdout without PowerShell treating normal progress as an exception.
-    $process = Start-Process -FilePath $python -ArgumentList @('-X','utf8',('\"'+$capture+'\"'),'--capture','--max-minutes','10') -WorkingDirectory $repo -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError ($stdout + '.stderr')
+    $process = Start-Process -FilePath $python -ArgumentList @('-X','utf8',('"'+$capture+'"'),'--capture','--max-minutes','10') -WorkingDirectory $repo -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError ($stdout + '.stderr')
     Note ('CAPTURE_EXIT=' + $process.ExitCode)
     exit $process.ExitCode
 } catch {
