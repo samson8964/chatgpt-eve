@@ -185,10 +185,12 @@ def main():
     mode.add_argument("--child",action="store_true",help=argparse.SUPPRESS)
     p.add_argument("--repo",type=Path,default=Path.home()/"EVE-V4-Code")
     p.add_argument("--v4-root",type=Path,default=Path.home()/"EVE-V4-Data")
-    p.add_argument("--root",type=Path,default=Path.home()/"EVE-BuyRadar-Data")
-    p.add_argument("--m0",type=Path,default=Path.home()/"eve-buy-order-m0.json")
+    p.add_argument("--root",type=Path,default=Path("D:/EVE-BuyRadar-Data") if os.name=="nt" else Path.home()/"EVE-BuyRadar-Data")
+    p.add_argument("--m0",type=Path,default=None)
     p.add_argument("--max-minutes",type=int,default=10)
     args=p.parse_args()
+    if args.m0 is None:
+        args.m0=args.root/"eve-buy-order-m0.json"
     if args.self_test:
         self_test()
         return 0
