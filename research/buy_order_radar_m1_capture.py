@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -59,7 +60,7 @@ def normalize(rows, health):
 
 def persist(db, capture, started, finished, books, summary):
     db.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS captures (
@@ -165,13 +166,16 @@ def self_test():
     with TemporaryDirectory() as tmp:
         p=Path(tmp)
         assert persist(p/"test.sqlite3","test",now(),now(),books,s)==1
-        with sqlite3.connect(p/"test.sqlite3") as c:
+        with closing(sqlite3.connect(p/"test.sqlite3")) as c:
             assert c.execute("SELECT remaining FROM buy_orders").fetchone()==(3,)
         (p/"m0.json").write_text(json.dumps({"status":"M0_PUBLIC_RESEARCH",
             "candidates":[{"location_id":loc,"type_id":2}]}),encoding="utf-8")
         checks,status=candidate_checks(p/"m0.json",books)
         assert checks[0]["anchored_buy_count"]==1 and checks[0]["anchored_max_bid"]==10.
-    print("M1_SELF_TEST_OK (8 synthetic checks)")
+        # Windows rejects unlink if either connection is still open.
+        (p/"test.sqlite3").unlink()
+        assert not (p/"test.sqlite3").exists()
+    print("M1_SELF_TEST_OK (9 synthetic checks, including database handle cleanup)")
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
