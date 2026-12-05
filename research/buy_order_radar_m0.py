@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import math
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -120,7 +121,8 @@ def audit(root, last, top):
     stations_seen = Counter()
     ranges_seen = defaultdict(set)
     first, latest = None, None
-    for folder in folders:
+    for index, folder in enumerate(folders, 1):
+        print(f'M0 {index}/{len(folders)} {folder.name}', file=sys.stderr, flush=True)
         try:
             m = json.loads((folder / "manifest.json").read_text(encoding="utf-8-sig"))
             if m.get("status") != "SHADOW_RECORDED" or m.get("source_input_integrity") != "ALL_PARSED":
@@ -209,7 +211,10 @@ def audit(root, last, top):
             "first_run": first, "latest_run": latest,
             "latest_jita_source_at": latest_jita.isoformat() if latest_jita else None,
             "jita_source_age_hours": round((datetime.now(timezone.utc)-latest_jita).total_seconds()/3600, 2) if latest_jita else None,
-            "latest_jita_buy_count": len(jita), "station_coverage": coverage,
+            "latest_jita_buy_count": len(jita),
+            "latest_target_missing_source_timestamps": sum(o["at"] is None for o in current.values()),
+            "latest_jita_missing_source_timestamps": sum(o["at"] is None for o in jita.values()),
+            "station_coverage": coverage,
             "positive_gross_candidates": len(ranked), "candidates": ranked[:top],
             "safe_to_place_orders_from_this_report": False}
 
