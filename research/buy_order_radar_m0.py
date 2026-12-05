@@ -43,6 +43,22 @@ def digest(path):
             h.update(block)
     return h.hexdigest()
 
+def verify_snapshot(path, manifest):
+    record = manifest.get("snapshot_hashes", {}).get("market_orders")
+    if not isinstance(record, dict):
+        raise ValueError("missing/invalid market snapshot manifest object")
+    expected = record.get("sha256")
+    size = record.get("bytes")
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise ValueError("missing/invalid manifest SHA256")
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("public snapshot file missing/not regular")
+    if not isinstance(size, int) or path.stat().st_size != size:
+        raise ValueError("public snapshot size mismatch")
+    if digest(path) != expected:
+        raise ValueError("public snapshot SHA256 mismatch")
+    return expected
+
 def parse(row):
     return dict(id=int(row["order_id"]), typ=int(row["type_id"]),
                 loc=int(row["location_id"]), price=float(row["price"]),
@@ -128,9 +144,7 @@ def audit(root, last, top):
             if m.get("status") != "SHADOW_RECORDED" or m.get("source_input_integrity") != "ALL_PARSED":
                 raise ValueError("run not completed/parsed")
             path = folder / "source" / "market_orders.csv.bz2"
-            expected = m.get("snapshot_hashes", {}).get("market_orders")
-            if not expected or digest(path) != expected:
-                raise ValueError("missing/mismatched public snapshot hash")
+            expected = verify_snapshot(path, m)
             if expected in seen:
                 duplicate.append(folder.name)
                 continue
@@ -234,7 +248,44 @@ def self_test():
     assert median_price([{"qty": 2, "price": 10.}, {"qty": 5, "price": 20.}]) == 20.
     assert jita_exit([dict(base, price=20., rem=2), dict(base, price=10., rem=4)], 5) == (5, 70.)
     assert jita_exit([dict(base, price=20., rem=2, minimum=2)], 1) == (0, 0.)
-    print("M0_SELF_TEST_OK (9 checks; synthetic only)")
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        loc = next(iter(STATIONS))
+        for i, remaining in enumerate((100, 70)):
+            folder = root / "runs" / f"20261205T0{i}2301Z-test"
+            path = folder / "source" / "market_orders.csv.bz2"
+            path.parent.mkdir(parents=True)
+            row = dict(order_id=1, type_id=2, location_id=loc,
+                       is_buy_order="True", price=10, volume_remain=remaining,
+                       volume_total=100, issued="2026-12-04T00:00:00Z",
+                       duration=30, range="region", min_volume=1,
+                       http_last_modified=(t+timedelta(hours=i)).isoformat(),
+                       region_id=4)
+            with bz2.open(path, "wt", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=sorted(REQUIRED))
+                writer.writeheader()
+                writer.writerow(row)
+                writer.writerow(dict(row, order_id=2, location_id=JITA,
+                                     price=20, volume_remain=100, region_id=10000002))
+            manifest = {"status":"SHADOW_RECORDED", "source_input_integrity":"ALL_PARSED",
+                        "source_market_orders":2,
+                        "snapshot_hashes":{"market_orders":{"bytes":path.stat().st_size,
+                                                            "sha256":digest(path)}}}
+            (folder/"manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        result = audit(root, 2, 20)
+        assert result["valid_runs"] == 2
+        assert result["candidates"][0]["inferred_quantity"] == 30
+        assert result["candidates"][0]["gross_spread_isk"] == 300
+        assert not result["safe_to_place_orders_from_this_report"]
+        bad = json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
+        bad["snapshot_hashes"]["market_orders"]["sha256"] = "0"*64
+        (folder/"manifest.json").write_text(json.dumps(bad), encoding="utf-8")
+        rejected = audit(root, 2, 20)
+        assert rejected["valid_runs"] == 1
+        assert rejected["skipped_runs"][0]["reason"] == "public snapshot SHA256 mismatch"
+        assert rejected["positive_gross_candidates"] == 0
+    print("M0_SELF_TEST_OK (9 unit + 7 manifest integration checks; synthetic only)")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
