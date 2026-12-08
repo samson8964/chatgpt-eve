@@ -1,0 +1,77 @@
+name: Public booster manufacturing price comparison
+on:
+  push:
+    branches: [research/private-inventory-query-20261208]
+    paths: ['.github/workflows/public-booster-prices.yml']
+permissions:
+  contents: read
+jobs:
+  quotes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read public ESI books and industry fees
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, urllib.request, urllib.parse, concurrent.futures, datetime, math, time
+          base='https://esi.evetech.net/latest'
+          def get(path,params=None):
+              url=base+path+('?' + urllib.parse.urlencode(params) if params else '')
+              for attempt in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'EVE public manufacturing research (github.com/samson8964/chatgpt-eve)','X-Compatibility-Date':'2025-12-16'})
+                      with urllib.request.urlopen(req,timeout=25) as r:
+                          return json.load(r),dict(r.headers.items())
+                  except Exception:
+                      if attempt==2: raise
+                      time.sleep(1+attempt)
+          recipes=[(25303,9950,25237,17,10),(25307,10155,25241,13,15),(25308,10156,25283,11,20),(25309,9947,25242,17,10),(25310,10151,25335,13,15),(25311,10152,25342,11,20),(25513,15459,25347,11,20)]
+          ids=sorted({40}|{i for _,o,m,_,_ in recipes for i in (o,m)})
+          def book(i):
+              p={'datasource':'tranquility','order_type':'all','type_id':i,'page':1}
+              data,h=get('/markets/10000002/orders/',p)
+              h={k.lower():v for k,v in h.items()}
+              n=int(h.get('x-pages',1)); allrows=list(data)
+              for page in range(2,n+1):
+                  p['page']=page
+                  d,hh=get('/markets/10000002/orders/',p)
+                  if int({k.lower():v for k,v in hh.items()}.get('x-pages',1))!=n: raise ValueError('PAGES_CHANGED')
+                  allrows+=d
+              if len({o['order_id'] for o in allrows})!=len(allrows): raise ValueError('DUPLICATE')
+              rows=[o for o in allrows if o['location_id']==60003760 and o['volume_remain']>0]
+              asks=sorted([[o['price'],o['volume_remain'],o.get('min_volume',1)] for o in rows if not o['is_buy_order']])
+              bids=sorted([[o['price'],o['volume_remain'],o.get('min_volume',1)] for o in rows if o['is_buy_order']],reverse=True)
+              return i,(asks,bids,h.get('date'),h.get('last-modified'),h.get('expires'))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+              books=dict(ex.map(book,ids))
+          systems,_=get('/industry/systems/')
+          prices,_=get('/markets/prices/')
+          idx=next(a['cost_index'] for s in systems if s['solar_system_id']==30000142 for a in s['cost_indices'] if a['activity']=='manufacturing')
+          adjusted={r['type_id']:r.get('adjusted_price') for r in prices}
+          def fill(levels,qty):
+              val=0
+              for p,v,m in levels:
+                  take=min(v,qty)
+                  if take<min(m,v): continue
+                  val+=take*p;qty-=take
+                  if not qty: return val
+              return None
+          for bp,o,m,q,t in recipes:
+              a,b,_,_,_=books[o]
+              ma=books[m][0];ga=books[40][0]
+              record={'bp':bp,'product':o,'material':m,'material_qty':q,'base_minutes':t,'material_ask':ma[0][0] if ma else None,'mega_ask':ga[0][0] if ga else None,'product_bid':b[0][0] if b else None,'product_ask':a[0][0] if a else None,'best_bid_qty':b[0][1] if b else 0,'best_ask_qty':a[0][1] if a else 0,'adjusted_material':adjusted.get(m),'adjusted_mega':adjusted.get(40),'cases':[]}
+              for runs in (1,10,100):
+                  for me in (0,10):
+                      qm=max(runs,math.ceil(round(q*runs*(1-me/100),2)))
+                      qg=max(runs,math.ceil(round(8*runs*(1-me/100),2)))
+                      x,y=fill(ma,qm),fill(ga,qg)
+                      mat=None if x is None or y is None else x+y
+                      fee=None if adjusted.get(m) is None or adjusted.get(40) is None else sum(math.floor((adjusted[m]*q+adjusted[40]*8)*runs*r) for r in (idx,.0025,.04))
+                      record['cases'].append({'runs':runs,'me':me,'material_cost':mat,'fee':fee,'bid_revenue':fill(b,runs),'ask_revenue':a[0][0]*runs if a else None})
+              print('QUOTE '+json.dumps(record,separators=(',',':')))
+          print('META '+json.dumps({'utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'index':idx,'market_cache':{i:books[i][2:] for i in ids}}))
+          PY
