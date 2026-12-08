@@ -63,7 +63,7 @@ jobs:
           for bp,o,m,q,t in recipes:
               a,b,_,_,_=books[o]
               ma=books[m][0];ga=books[40][0]
-              record={'bp':bp,'product':o,'material':m,'material_qty':q,'base_minutes':t,'material_ask':ma[0][0] if ma else None,'mega_ask':ga[0][0] if ga else None,'product_bid':b[0][0] if b else None,'product_ask':a[0][0] if a else None,'best_bid_qty':b[0][1] if b else 0,'best_ask_qty':a[0][1] if a else 0,'adjusted_material':adjusted.get(m),'adjusted_mega':adjusted.get(40),'cases':[]}
+              record={'material_bid':books[m][1][0][0] if books[m][1] else None,'material_bid_qty':books[m][1][0][1] if books[m][1] else 0,'material_ask_qty':ma[0][1] if ma else 0,'mega_bid':books[40][1][0][0] if books[40][1] else None,'mega_bid_qty':books[40][1][0][1] if books[40][1] else 0,'bp':bp,'product':o,'material':m,'material_qty':q,'base_minutes':t,'material_ask':ma[0][0] if ma else None,'mega_ask':ga[0][0] if ga else None,'product_bid':b[0][0] if b else None,'product_ask':a[0][0] if a else None,'best_bid_qty':b[0][1] if b else 0,'best_ask_qty':a[0][1] if a else 0,'adjusted_material':adjusted.get(m),'adjusted_mega':adjusted.get(40),'cases':[]}
               for runs in (1,10,100):
                   for me in (0,10):
                       qm=max(runs,math.ceil(round(q*runs*(1-me/100),2)))
