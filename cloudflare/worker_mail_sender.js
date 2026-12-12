@@ -8,6 +8,10 @@ const MAIL_ACCESS_TOKEN_CACHE_KEY = "https://eve-contract-opener.internal/mail-a
 const SKILL_SCOPE = "esi-skills.read_skills.v1 esi-skills.read_skillqueue.v1 esi-wallet.read_character_wallet.v1 esi-markets.read_character_orders.v1 esi-contracts.read_character_contracts.v1 esi-assets.read_assets.v1";
 const SKILL_ACCESS_TOKEN_CACHE_KEY = "https://eve-contract-opener.internal/skill-access-token";
 const REQUIRED_SKILL_CHARACTER = "MikeChong";
+const ROUTE_SCOPES = ["esi-ui.write_waypoint.v1", "esi-location.read_location.v1"];
+const ROUTE_CHARACTERS = ["MikeChong", "LadyGuaGua", "LadyBaBa"];
+const ROUTE_COOKIE = "eve_route_state";
+const routeWrites = new Set();
 const GITHUB_REPO = "samson8964/chatgpt-eve";
 
 let memoryMailAccessToken = "";
@@ -21,6 +25,10 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/auth-route" && request.method === "GET") {
+      return startRouteAuth(url, env);
+    }
+    if (url.pathname === "/api/route-waypoints") return handleRouteWaypoints(request, env);
     if (url.pathname === "/auth-mail") return startMailAuth(env);
     if (url.pathname === "/logout-mail") return logoutMail(env);
     if (url.pathname === "/mail-status") return mailStatus(env);
@@ -34,6 +42,9 @@ export default {
 
     if (url.pathname === "/callback") {
       const cookies = parseCookies(request.headers.get("Cookie") || "");
+      if (cookies[ROUTE_COOKIE] && cookies[ROUTE_COOKIE] === url.searchParams.get("state")) {
+        return handleRouteCallback(url, env);
+      }
       if (cookies.eve_skill_state) return handleSkillCallback(request, env, cookies);
       if (cookies.eve_mail_state) return handleMailCallback(request, env, cookies);
     }
@@ -719,3 +730,137 @@ function text(body, status = 200) { return new Response(body, { status, headers:
 function html(body, status = 200) { return new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8" } }); }
 function json(obj, status = 200) { return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json; charset=utf-8" } }); }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+function routeCharacter(value) {
+  if (typeof value !== "string") return undefined;
+  return ROUTE_CHARACTERS.find(name => name.toLowerCase() === value.trim().toLowerCase());
+}
+
+function routeProfileKey(character) {
+  return "route_auth_v1:" + character.toLowerCase();
+}
+
+function routeIdentity(token) {
+  const claims = decodeJwtClaims(token);
+  const characterId = Number(/^CHARACTER:EVE:(\d+)$/.exec(claims.sub || "")?.[1]);
+  const scopes = Array.isArray(claims.scp) ? claims.scp : String(claims.scp || "").split(" ");
+  if (!Number.isSafeInteger(characterId) || characterId < 1 ||
+      !ROUTE_SCOPES.every(scope => scopes.includes(scope))) return {};
+  return { characterId, character: routeCharacter(claims.name) };
+}
+
+function startRouteAuth(url, env) {
+  const character = routeCharacter(url.searchParams.get("character"));
+  if (!character) return text("Select a supported EVE character in the URL.", 400);
+  if (!env.EVE_CLIENT_ID || !env.EVE_REDIRECT_URI || !env.EVE_CLIENT_SECRET || !env.AUTH_STORE) {
+    return text("EVE route authorization is not configured.", 503);
+  }
+  const state = randomHex(16) + "." + ROUTE_CHARACTERS.indexOf(character);
+  const target = new URL(SSO_AUTHORIZE);
+  target.search = new URLSearchParams({
+    response_type: "code",
+    client_id: env.EVE_CLIENT_ID,
+    redirect_uri: env.EVE_REDIRECT_URI,
+    scope: ROUTE_SCOPES.join(" "),
+    state,
+  }).toString();
+  return new Response(null, {
+    status: 302,
+    headers: { Location: target.href, "Set-Cookie": cookie(ROUTE_COOKIE, state, 600) },
+  });
+}
+
+async function handleRouteCallback(url, env) {
+  const challenge = /^([a-f0-9]{32})\.(\d+)$/.exec(url.searchParams.get("state") || "");
+  const character = challenge && ROUTE_CHARACTERS[Number(challenge[2])];
+  const code = url.searchParams.get("code");
+  if (!character || !code) return text("Route permission was not granted.", 400);
+  try {
+    const reply = await tokenRequest(env, new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+    }));
+    const identity = routeIdentity(reply.access_token);
+    if (!reply.ok || !reply.refresh_token || identity.character !== character) {
+      return text("Check that you selected the requested character and both route scopes.", 403);
+    }
+    await env.AUTH_STORE.put(routeProfileKey(character), JSON.stringify({
+      characterId: identity.characterId,
+      refreshToken: reply.refresh_token,
+    }));
+    return new Response("EVE route authorization saved for " + character, {
+      headers: { "Set-Cookie": expiredCookie(ROUTE_COOKIE), "Cache-Control": "no-store" },
+    });
+  } catch {
+    return text("Route authorization could not be saved.", 502);
+  }
+}
+
+async function handleRouteWaypoints(request, env) {
+  if (request.method !== "POST") return text("Method not allowed", 405);
+  const denied = requireApiKey(request, env);
+  if (denied) return denied;
+  let payload;
+  try {
+    payload = await request.json();
+  } catch {
+    return json({ error: "invalid_route", accepted: 0 }, 400);
+  }
+  const character = routeCharacter(payload?.character);
+  const origin = payload?.origin;
+  const waypoints = payload?.waypoints;
+  const validSystem = id => Number.isSafeInteger(id) && id >= 30000000 && id < 31000000;
+  if (!character || !validSystem(origin) || !Array.isArray(waypoints) ||
+      !waypoints.length || waypoints.some(id => !validSystem(id)) ||
+      new Set([origin, ...waypoints]).size !== waypoints.length + 1) {
+    return json({ error: "invalid_route", accepted: 0 }, 400);
+  }
+  if (routeWrites.has(character)) return json({ error: "route_in_progress", accepted: 0 }, 409);
+  routeWrites.add(character);
+  let accepted = 0;
+  try {
+    const key = routeProfileKey(character);
+    const profile = await env.AUTH_STORE.get(key, "json");
+    if (!profile?.refreshToken) return json({ error: "authorization_required", accepted }, 403);
+    const token = await tokenRequest(env, new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: profile.refreshToken,
+    }));
+    const identity = routeIdentity(token.access_token);
+    if (!token.ok || identity.character !== character || identity.characterId !== profile.characterId) {
+      return json({ error: "authorization_required", accepted }, 403);
+    }
+    if (token.refresh_token && token.refresh_token !== profile.refreshToken) {
+      await env.AUTH_STORE.put(key, JSON.stringify({ ...profile, refreshToken: token.refresh_token }));
+    }
+    const headers = { Authorization: "Bearer " + token.access_token,
+      "X-Compatibility-Date": "2025-12-16", Accept: "application/json" };
+    const location = await fetch(ESI_BASE + "/characters/" + profile.characterId + "/location/", { headers });
+    if (!location.ok) return json({ error: "location_failed", accepted }, 502);
+    if ((await location.json()).solar_system_id !== origin) {
+      return json({ error: "origin_mismatch", accepted }, 409);
+    }
+
+    // Insert in reverse order so the new route is first, leaving old waypoints intact.
+    for (const destination of waypoints.slice().reverse()) {
+      const query = new URLSearchParams({
+        destination_id: destination,
+        add_to_beginning: "true",
+        clear_other_waypoints: "false",
+      });
+      const response = await fetch(ESI_BASE + "/ui/autopilot/waypoint/?" + query, {
+        method: "POST", headers,
+      });
+      if (response.status !== 204) {
+        return json({ error: response.status >= 500 ? "waypoint_response_unknown" : "waypoint_failed",
+          accepted, upstream_status: response.status }, 502);
+      }
+      accepted++;
+    }
+    return json({ ok: true, accepted });
+  } catch {
+    return json({ error: "waypoint_response_unknown", accepted }, 502);
+  } finally {
+    routeWrites.delete(character);
+  }
+}
