@@ -1,0 +1,78 @@
+name: EVE route and waypoints
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: Current solar system in English, Chinese, or by system ID
+        required: true
+      via:
+        description: Ordered destination names separated by | (optional)
+        required: false
+      region:
+        description: Search region names separated by | (defaults to Blood Raider regions)
+        required: false
+      stops:
+        description: Number of systems to scan when planning by region
+        required: true
+        type: number
+        default: 10
+      character:
+        description: In-game character for a send
+        required: true
+        type: choice
+        default: MikeChong
+        options:
+          - MikeChong
+          - LadyGuaGua
+          - LadyBaBa
+      send:
+        description: Insert in-game waypoints (otherwise only plan)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eve-route-waypoints
+  cancel-in-progress: false
+
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Plan or queue waypoints
+        shell: bash
+        env:
+          ROUTE_START: ${{ inputs.start }}
+          ROUTE_VIA: ${{ inputs.via }}
+          ROUTE_REGION: ${{ inputs.region }}
+          ROUTE_STOPS: ${{ inputs.stops }}
+          ROUTE_CHARACTER: ${{ inputs.character }}
+          ROUTE_SEND: ${{ inputs.send }}
+          EVE_MAIL_API_KEY: ${{ inputs.send && secrets.EVE_MAIL_API_KEY || '' }}
+        run: |
+          set -euo pipefail
+          args=(--summary --start "$ROUTE_START" --stops "$ROUTE_STOPS")
+          if [[ -n "$ROUTE_VIA" && -n "$ROUTE_REGION" ]]; then
+            echo 'Choose ordered destinations or regions.'
+            exit 2
+          elif [[ -n "$ROUTE_VIA" ]]; then
+            IFS='|' read -r -a items <<< "$ROUTE_VIA"
+            args+=(--via "${items[@]}")
+          elif [[ -n "$ROUTE_REGION" ]]; then
+            IFS='|' read -r -a items <<< "$ROUTE_REGION"
+            args+=(--region "${items[@]}")
+          else
+            args+=(--faction blood-raiders)
+          fi
+          if [[ "$ROUTE_SEND" == "true" ]]; then
+            args+=(--send --character "$ROUTE_CHARACTER")
+          fi
+          python -m v4.eve_route "${args[@]}"
