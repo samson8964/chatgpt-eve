@@ -1,6 +1,11 @@
 name: EVE route and waypoints
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'v4/eve_route.py'
+      - '.github/workflows/eve-route-waypoints.yml'
   workflow_dispatch:
     inputs:
       start:
@@ -26,11 +31,14 @@ on:
           - MikeChong
           - LadyGuaGua
           - LadyBaBa
-      send:
-        description: Insert in-game waypoints (otherwise only plan)
+      mode:
+        description: Preview only or insert waypoints in the game
         required: true
-        type: boolean
-        default: false
+        type: choice
+        default: preview
+        options:
+          - preview
+          - send
 
 permissions:
   contents: read
@@ -50,17 +58,19 @@ jobs:
       - name: Plan or queue waypoints
         shell: bash
         env:
-          ROUTE_START: ${{ inputs.start }}
+          ROUTE_START: ${{ inputs.start || 'Kulu' }}
           ROUTE_VIA: ${{ inputs.via }}
           ROUTE_REGION: ${{ inputs.region }}
-          ROUTE_STOPS: ${{ inputs.stops }}
+          ROUTE_STOPS: ${{ inputs.stops || 10 }}
           ROUTE_CHARACTER: ${{ inputs.character }}
-          ROUTE_SEND: ${{ inputs.send }}
-          EVE_MAIL_API_KEY: ${{ inputs.send && secrets.EVE_MAIL_API_KEY || '' }}
+          ROUTE_SEND: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'send' }}
+          EVE_MAIL_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'send' && secrets.EVE_MAIL_API_KEY || '' }}
         run: |
           set -euo pipefail
           args=(--summary --start "$ROUTE_START" --stops "$ROUTE_STOPS")
-          if [[ -n "$ROUTE_VIA" && -n "$ROUTE_REGION" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            args+=(--via Soumi Choga Imih Neesher Ordion)
+          elif [[ -n "$ROUTE_VIA" && -n "$ROUTE_REGION" ]]; then
             echo 'Choose ordered destinations or regions.'
             exit 2
           elif [[ -n "$ROUTE_VIA" ]]; then
