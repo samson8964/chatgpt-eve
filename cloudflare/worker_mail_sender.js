@@ -892,7 +892,7 @@ export class RouteGuard {
     const locate = async()=>{
       this.stage = "location_failed";
       const res = await fetch(ESI_BASE+"/characters/"+profile.characterId+"/location/",
-        {headers,redirect:"error",signal:AbortSignal.timeout(8000)});
+        {headers,redirect:"manual",signal:AbortSignal.timeout(8000)});
       if (!res.ok) return null;
       const id = (await res.json()).solar_system_id;
       return systemId(id) ? id : null;
@@ -940,7 +940,7 @@ export class RouteGuard {
         const query = new URLSearchParams({destination_id:destination,
           add_to_beginning:"true",clear_other_waypoints:"false"});
         const resp = await fetch(ESI_BASE+"/ui/autopilot/waypoint/?"+query,{
-          method:"POST",headers,redirect:"error",signal:AbortSignal.timeout(8000)
+          method:"POST",headers,redirect:"manual",signal:AbortSignal.timeout(8000)
         });
         if (resp.status !== 204) {
           if (!accepted && resp.status>=400 && resp.status<500)

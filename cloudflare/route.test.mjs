@@ -64,6 +64,7 @@ function fake(t,{move=false,fail=false,bad=false}={}) {
     if(url.includes('/latest/') && url.includes('sde.')) return Response.json({release});
     if(url.includes('/system_jumps/')) return Response.json([{system_id:b,ship_jumps:1}]);
     if(url.includes('waypoint')) {
+      assert.equal(init.redirect,"manual");
       const q=new URL(url).searchParams;
       assert.equal(q.get('clear_other_waypoints'),'false');
       assert.equal(init.method,'POST');
