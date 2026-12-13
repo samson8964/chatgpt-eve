@@ -9,13 +9,18 @@ on:
   workflow_dispatch:
     inputs:
       start:
-        description: Current solar system in English, Chinese, or by system ID
-        required: true
+        description: Optional start for preview. Leave blank to locate the character privately
+        required: false
+      faction:
+        description: Target pirate regions
+        type: choice
+        default: blood-raiders
+        options: [blood-raiders, guristas, angels, serpentis, sansha]
       via:
         description: Ordered destination names separated by | (optional)
         required: false
       region:
-        description: Search region names separated by | (defaults to Blood Raider regions)
+        description: Optional regions separated by |
         required: false
       stops:
         description: Number of systems to scan when planning by region
@@ -31,6 +36,7 @@ on:
           - MikeChong
           - LadyGuaGua
           - LadyBaBa
+          - Arb Hunter
       mode:
         description: Preview only or insert waypoints in the game
         required: true
@@ -58,18 +64,20 @@ jobs:
       - name: Plan or queue waypoints
         shell: bash
         env:
-          ROUTE_START: ${{ inputs.start || 'Kulu' }}
+          ROUTE_START: ${{ inputs.start }}
+          ROUTE_FACTION: ${{ inputs.faction || 'blood-raiders' }}
           ROUTE_VIA: ${{ inputs.via }}
           ROUTE_REGION: ${{ inputs.region }}
           ROUTE_STOPS: ${{ inputs.stops || 10 }}
           ROUTE_CHARACTER: ${{ inputs.character }}
           ROUTE_SEND: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'send' }}
-          EVE_MAIL_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'send' && secrets.EVE_MAIL_API_KEY || '' }}
+          EVE_MAIL_API_KEY: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && secrets.EVE_MAIL_API_KEY || '' }}
         run: |
           set -euo pipefail
-          args=(--summary --start "$ROUTE_START" --stops "$ROUTE_STOPS")
+          args=(--summary --stops "$ROUTE_STOPS" --character "${ROUTE_CHARACTER:-MikeChong}")
+          if [[ -n "$ROUTE_START" ]]; then args+=(--start "$ROUTE_START"); fi
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            args+=(--via Soumi Choga Imih Neesher Ordion)
+            args+=(--start Kulu --via Soumi Choga Imih Neesher Ordion)
           elif [[ -n "$ROUTE_VIA" && -n "$ROUTE_REGION" ]]; then
             echo 'Choose ordered destinations or regions.'
             exit 2
@@ -80,9 +88,9 @@ jobs:
             IFS='|' read -r -a items <<< "$ROUTE_REGION"
             args+=(--region "${items[@]}")
           else
-            args+=(--faction blood-raiders)
+            args+=(--faction "$ROUTE_FACTION")
           fi
           if [[ "$ROUTE_SEND" == "true" ]]; then
-            args+=(--send --character "$ROUTE_CHARACTER")
+            args+=(--send)
           fi
           python -m v4.eve_route "${args[@]}"
