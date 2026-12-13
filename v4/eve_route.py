@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 SDE = "https://sde.evetech.net/tranquility/latest/"
 ESI = "https://esi.evetech.net"
@@ -177,16 +178,30 @@ def choose_scan_route(systems, graph, start, regions, count, jumps):
     return trace(parent, scan[0])[:-1] + list(scan), list(scan)
 
 
+def bridge_key():
+    credential = os.environ.get("EVE_MAIL_API_KEY")
+    if not credential and sys.platform == "win32":
+        from v4.local_bridge_auth import get_bridge_key
+        credential = get_bridge_key()
+    if not credential:
+        raise RouteError("EVE bridge credential unavailable")
+    return credential
+
+
+def current_location(character):
+    query = urlencode({"character": character})
+    data, _ = fetch(BRIDGE + "/api/route-location?" + query, token=bridge_key())
+    result = json.loads(data)
+    system_id = result.get("solar_system_id")
+    if not result.get("ok") or not isinstance(system_id, int):
+        raise RouteError("Could not verify current EVE location")
+    return str(system_id)
+
+
 def publish(start, waypoints, character):
     if not waypoints or len(set([start, *waypoints])) != len(waypoints) + 1:
         raise RouteError("Send requires a route with at least one jump and no repeated systems")
-    credential = os.environ.get("EVE_MAIL_API_KEY")
-    if not credential:
-        if sys.platform == "win32":
-            from v4.local_bridge_auth import get_bridge_key
-            credential = get_bridge_key()
-    if not credential:
-        raise RouteError("EVE bridge credential unavailable")
+    credential = bridge_key()
     body = {"character": character, "origin": start, "waypoints": waypoints}
     data, _ = fetch(BRIDGE + "/api/route-waypoints", body=body, token=credential)
     result = json.loads(data)
@@ -197,7 +212,7 @@ def publish(start, waypoints, character):
 
 def run(args):
     systems, graph = read_map()
-    start = resolve(systems, args.start, summary=args.summary)
+    start = resolve(systems, args.start or current_location(args.character), summary=args.summary)
     traffic_at = None
     if args.via:
         stops = [resolve(systems, name, summary=args.summary) for name in args.via]
@@ -223,18 +238,18 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--start", required=True, help="Current system, in English, Simplified Chinese, or EVE ID")
-    mode = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument("--start", help="Current system, or omit to read the authorized character location")
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--via", nargs="+", metavar="SYSTEM", help="Visit the listed systems in order")
     mode.add_argument("--region", nargs="+", metavar="REGION", help="Search these English region names")
     mode.add_argument("--faction", choices=["blood-raiders"], help="Search the supported faction's regions")
     parser.add_argument("--stops", type=int, default=10)
-    parser.add_argument("--character")
+    parser.add_argument("--character", default="MikeChong")
     parser.add_argument("--send", action="store_true")
     parser.add_argument("--summary", action="store_true", help="Omit system names and IDs from output")
     args = parser.parse_args()
-    if args.stops < 2:
-        parser.error("--stops must be at least 2")
+    if not 2 <= args.stops <= 30:
+        parser.error("--stops must be between 2 and 30")
     if args.send and not args.character:
         parser.error("--send needs --character")
     try:
