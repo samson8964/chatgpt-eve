@@ -29,6 +29,7 @@ export default {
       return startRouteAuth(url, env);
     }
     if (url.pathname === "/api/route-waypoints") return handleRouteWaypoints(request, env);
+    if (url.pathname === "/api/route-location") return handleRouteLocation(request, env);
     if (url.pathname === "/auth-mail") return startMailAuth(env);
     if (url.pathname === "/logout-mail") return logoutMail(env);
     if (url.pathname === "/mail-status") return mailStatus(env);
@@ -793,6 +794,48 @@ async function handleRouteCallback(url, env) {
     });
   } catch {
     return text("Route authorization could not be saved.", 502);
+  }
+}
+
+// Authenticated read-only location lookup for the route planner. Do not log coordinates.
+async function handleRouteLocation(request, env) {
+  if (request.method !== "GET") return text("Method not allowed", 405);
+  const denied = requireApiKey(request, env);
+  if (denied) return denied;
+  const reply = (obj, status = 200) => new Response(JSON.stringify(obj), {
+    status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+  });
+  const character = routeCharacter(new URL(request.url).searchParams.get("character"));
+  if (!character) return reply({ error: "invalid_character" }, 400);
+  if (routeWrites.has(character)) return reply({ error: "route_in_progress" }, 409);
+  routeWrites.add(character);
+  try {
+    const key = routeProfileKey(character);
+    const profile = await env.AUTH_STORE.get(key, "json");
+    if (!profile?.refreshToken) return reply({ error: "authorization_required" }, 403);
+    const token = await tokenRequest(env, new URLSearchParams({
+      grant_type: "refresh_token", refresh_token: profile.refreshToken,
+    }));
+    const identity = routeIdentity(token.access_token);
+    if (!token.ok || identity.character !== character || identity.characterId !== profile.characterId) {
+      return reply({ error: "authorization_required" }, 403);
+    }
+    if (token.refresh_token && token.refresh_token !== profile.refreshToken) {
+      await env.AUTH_STORE.put(key, JSON.stringify({ ...profile, refreshToken: token.refresh_token }));
+    }
+    const headers = { Authorization: "Bearer " + token.access_token,
+      "X-Compatibility-Date": "2025-12-16", Accept: "application/json" };
+    const response = await fetch(ESI_BASE + "/characters/" + profile.characterId + "/location/", { headers });
+    if (!response.ok) return reply({ error: "location_failed" }, 502);
+    const id = (await response.json()).solar_system_id;
+    if (!Number.isSafeInteger(id) || id < 30000000 || id >= 31000000) {
+      return reply({ error: "location_failed" }, 502);
+    }
+    return reply({ ok: true, solar_system_id: id });
+  } catch {
+    return reply({ error: "location_failed" }, 502);
+  } finally {
+    routeWrites.delete(character);
   }
 }
 
