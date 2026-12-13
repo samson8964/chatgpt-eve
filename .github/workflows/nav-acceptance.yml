@@ -1,0 +1,49 @@
+name: Private navigation acceptance
+on:
+  push:
+    branches: ['verify/eve-navigation-20261213']
+    paths: ['.github/workflows/nav-acceptance.yml']
+permissions: {}
+jobs:
+  probe:
+    if: github.repository == 'samson8964/chatgpt-eve' && github.actor == 'samson8964'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Confirm location, preview and regression checks without logging player data
+        env:
+          KEY: ${{ secrets.EVE_MAIL_API_KEY }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,urllib.request as u,urllib.error as e
+          def check(label,endpoint,body=None):
+              q=u.Request('https://eve-contract-opener.99617224.workers.dev/api/'+endpoint,headers={
+                'User-Agent':'chatgpt-eve route planner (github.com/samson8964/chatgpt-eve)',
+                'Content-Type':'application/json','Authorization':'Bearer '+os.environ['KEY']},
+                data=json.dumps(body).encode() if body else None)
+              try: res=u.urlopen(q,timeout=100)
+              except e.HTTPError as err: res=err
+              print(label,'status',res.status,'type',res.headers.get_content_type())
+              raw=res.read()
+              try: data=json.loads(raw)
+              except ValueError:
+                  print('non-json, edge filter:',b'1010' in raw or b'cloudflare' in raw.lower())
+                  return {}
+              why=data.get('error')
+              if why in ['location_failed','origin_not_highsec','no_safe_route','authorization_required',
+                'map_unavailable','sso_unavailable','route_unavailable','token_refresh_failed',
+                'esi_market_failed','esi_error','invalid_route','origin_mismatch','too_many_hops',
+                'waypoint_failed','waypoint_response_unknown','duplicate_suppressed','inspect_partial_route',
+                'route_in_progress','structure_market_failed']: print('reason',why)
+              for k in ['ok','highsec','traffic_available','origin_rechecked','accepted','upstream_status','scan_stops']:
+                  if type(data.get(k)) in (int,bool): print(label,k,data[k])
+              return data
+          check("4h","structure-market?structure_id=1053970513596&page=1")
+          check("cj","structure-market?structure_id=1049588174021&page=1&auth_profile=cj")
+          loc=check("location","route-location?character=MikeChong")
+          assert loc.get("ok") and type(loc.get("solar_system_id")) is int
+          route=check("preview","route-plan",{"action":"preview"})
+          assert route.get("ok") and route["jumps"]==route["verified"]>=10 and route["scan_stops"]==10 and route["highsec"]
+          print("live highsec preview passed", "within send limit",route["jumps"]<=36)
+          PY
