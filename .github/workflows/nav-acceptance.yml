@@ -6,11 +6,11 @@ on:
 permissions: {}
 jobs:
   probe:
-    if: github.repository == 'samson8964/chatgpt-eve' && github.actor == 'samson8964'
+    if: github.repository == 'samson8964/chatgpt-eve' && github.actor == 'samson8964' && github.run_attempt == 1 && github.event.before == 'e016daca81354b9a86ca4c7ce73693fa59fb690e'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
-      - name: Confirm location, preview and regression checks without logging player data
+      - name: One authorized navigation send with aggregate acknowledgments only
         env:
           KEY: ${{ secrets.EVE_MAIL_API_KEY }}
         run: |
@@ -39,6 +39,8 @@ jobs:
               for k in ['ok','highsec','traffic_available','origin_rechecked','accepted','upstream_status','scan_stops']:
                   if type(data.get(k)) in (int,bool): print(label,k,data[k])
               return data
+          import datetime
+          assert datetime.datetime.now(datetime.timezone.utc) < datetime.datetime.fromisoformat("2026-12-13T08:00:00+00:00")
           check("4h","structure-market?structure_id=1053970513596&page=1")
           check("cj","structure-market?structure_id=1049588174021&page=1&auth_profile=cj")
           loc=check("location","route-location?character=MikeChong")
@@ -46,4 +48,9 @@ jobs:
           route=check("preview","route-plan",{"action":"preview"})
           assert route.get("ok") and route["jumps"]==route["verified"]>=10 and route["scan_stops"]==10 and route["highsec"]
           print("live highsec preview passed", "within send limit",route["jumps"]<=36)
+          assert route["jumps"]<=36
+          ack=check("send","route-plan",{"action":"send"})
+          assert ack.get("ok") and ack["origin_rechecked"] and ack["highsec"]
+          assert ack["accepted"]==ack["verified"]==ack["jumps"]>=10 and ack["scan_stops"]==10
+          print("PASS: each high-sec jump acknowledged by ESI")
           PY
