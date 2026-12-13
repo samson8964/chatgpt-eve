@@ -98,36 +98,6 @@ jobs:
           print('scheduler configured:', scheduler.get('configured'), scheduler.get('fast_scan'), scheduler.get('bpc_deep'))
           PY
 
-      - name: Verify route permissions and real map (read only)
-        continue-on-error: true
-        run: |
-          python - <<'PY'
-          import os, json, urllib.request, urllib.error
-          root=os.environ["WORKER_URL"]+"/api/"
-          headers={"Authorization":"Bearer "+os.environ["EVE_MAIL_API_KEY"],"Content-Type":"application/json"}
-          def check(endpoint, data=None):
-              req=urllib.request.Request(root+endpoint,data=data,headers=headers)
-              try:
-                  with urllib.request.urlopen(req,timeout=80) as r:
-                      return json.load(r)
-              except urllib.error.HTTPError as exc:
-                  try:
-                      err=json.load(exc).get("error")
-                  except Exception:
-                      err=None
-                  safe={"authorization_required","origin_not_highsec","map_unavailable","location_failed",
-                        "route_unavailable","no_safe_route","sso_unavailable","route_in_progress"}
-                  print("route_http",exc.code,"reason",err if err in safe else "unverified")
-                  raise SystemExit(1)
-          loc=check("route-location?character=MikeChong")
-          assert loc.get("ok") and type(loc.get("solar_system_id")) is int
-          print("authorized_location=ok")
-          summary=check("route-plan",b'{"action":"preview"}')
-          assert summary["ok"] and summary["verified"]==summary["jumps"] and summary["highsec"]
-          assert summary["accepted"]==0 and summary["scan_stops"]==10
-          print("route_preview=verified","traffic_available",bool(summary.get("traffic_available")))
-          PY
-
       - name: Verify C-J6MT live ESI market permission (non-blocking)
         shell: bash
         run: |
@@ -184,3 +154,32 @@ jobs:
         if: env.EVE_DISPATCH_TOKEN == ''
         run: |
           echo "::warning::EVE_DISPATCH_TOKEN is missing. Cron triggers are deployed but cannot dispatch GitHub workflows until this secret is added and this deploy workflow is re-run."
+
+      - name: Verify route permissions and real map (read only)
+        run: |
+          python - <<'PY'
+          import os, json, urllib.request, urllib.error
+          root=os.environ["WORKER_URL"]+"/api/"
+          headers={"User-Agent":"chatgpt-eve route planner (github.com/samson8964/chatgpt-eve)","Authorization":"Bearer "+os.environ["EVE_MAIL_API_KEY"],"Content-Type":"application/json"}
+          def check(endpoint, data=None):
+              req=urllib.request.Request(root+endpoint,data=data,headers=headers)
+              try:
+                  with urllib.request.urlopen(req,timeout=80) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as exc:
+                  try:
+                      err=json.load(exc).get("error")
+                  except Exception:
+                      err=None
+                  safe={"guard_missing","guard_unavailable","guard_storage","profile_unavailable","authorization_required","origin_not_highsec","map_unavailable","location_failed",
+                        "route_unavailable","no_safe_route","sso_unavailable","route_in_progress"}
+                  print("route_http",exc.code,"reason",err if err in safe else "unverified")
+                  raise SystemExit(1)
+          loc=check("route-location?character=MikeChong")
+          assert loc.get("ok") and type(loc.get("solar_system_id")) is int
+          print("authorized_location=ok")
+          summary=check("route-plan",b'{"action":"preview"}')
+          assert summary["ok"] and summary["verified"]==summary["jumps"] and summary["highsec"]
+          assert summary["accepted"]==0 and summary["scan_stops"]==10
+          print("route_preview=verified","traffic_available",bool(summary.get("traffic_available")))
+          PY
