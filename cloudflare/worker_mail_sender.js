@@ -9,9 +9,9 @@ const SKILL_SCOPE = "esi-skills.read_skills.v1 esi-skills.read_skillqueue.v1 esi
 const SKILL_ACCESS_TOKEN_CACHE_KEY = "https://eve-contract-opener.internal/skill-access-token";
 const REQUIRED_SKILL_CHARACTER = "MikeChong";
 const ROUTE_SCOPES = ["esi-ui.write_waypoint.v1", "esi-location.read_location.v1"];
-const ROUTE_CHARACTERS = ["MikeChong", "LadyGuaGua", "LadyBaBa"];
+const ROUTE_CHARACTERS = ["MikeChong", "LadyGuaGua", "LadyBaBa", "Arb Hunter"];
 const ROUTE_COOKIE = "eve_route_state";
-const routeWrites = new Set();
+
 const GITHUB_REPO = "samson8964/chatgpt-eve";
 
 let memoryMailAccessToken = "";
@@ -28,7 +28,8 @@ export default {
     if (url.pathname === "/auth-route" && request.method === "GET") {
       return startRouteAuth(url, env);
     }
-    if (url.pathname === "/api/route-waypoints") return handleRouteWaypoints(request, env);
+    if (["/api/route-waypoints", "/api/route-location", "/api/route-plan", "/api/chat-route"].includes(url.pathname))
+      return routeRequest(request, env, url);
     if (url.pathname === "/auth-mail") return startMailAuth(env);
     if (url.pathname === "/logout-mail") return logoutMail(env);
     if (url.pathname === "/mail-status") return mailStatus(env);
@@ -796,71 +797,156 @@ async function handleRouteCallback(url, env) {
   }
 }
 
-async function handleRouteWaypoints(request, env) {
-  if (request.method !== "POST") return text("Method not allowed", 405);
-  const denied = requireApiKey(request, env);
-  if (denied) return denied;
-  let payload;
-  try {
-    payload = await request.json();
-  } catch {
-    return json({ error: "invalid_route", accepted: 0 }, 400);
-  }
-  const character = routeCharacter(payload?.character);
-  const origin = payload?.origin;
-  const waypoints = payload?.waypoints;
-  const validSystem = id => Number.isSafeInteger(id) && id >= 30000000 && id < 31000000;
-  if (!character || !validSystem(origin) || !Array.isArray(waypoints) ||
-      !waypoints.length || waypoints.some(id => !validSystem(id)) ||
-      new Set([origin, ...waypoints]).size !== waypoints.length + 1) {
-    return json({ error: "invalid_route", accepted: 0 }, 400);
-  }
-  if (routeWrites.has(character)) return json({ error: "route_in_progress", accepted: 0 }, 409);
-  routeWrites.add(character);
-  let accepted = 0;
-  try {
-    const key = routeProfileKey(character);
-    const profile = await env.AUTH_STORE.get(key, "json");
-    if (!profile?.refreshToken) return json({ error: "authorization_required", accepted }, 403);
-    const token = await tokenRequest(env, new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: profile.refreshToken,
-    }));
-    const identity = routeIdentity(token.access_token);
-    if (!token.ok || identity.character !== character || identity.characterId !== profile.characterId) {
-      return json({ error: "authorization_required", accepted }, 403);
-    }
-    if (token.refresh_token && token.refresh_token !== profile.refreshToken) {
-      await env.AUTH_STORE.put(key, JSON.stringify({ ...profile, refreshToken: token.refresh_token }));
-    }
-    const headers = { Authorization: "Bearer " + token.access_token,
-      "X-Compatibility-Date": "2025-12-16", Accept: "application/json" };
-    const location = await fetch(ESI_BASE + "/characters/" + profile.characterId + "/location/", { headers });
-    if (!location.ok) return json({ error: "location_failed", accepted }, 502);
-    if ((await location.json()).solar_system_id !== origin) {
-      return json({ error: "origin_mismatch", accepted }, 409);
-    }
+import { systemId, factions, loadMap, traffic, plan, verify } from "./route_plan.mjs";
 
-    // Insert in reverse order so the new route is first, leaving old waypoints intact.
-    for (const destination of waypoints.slice().reverse()) {
-      const query = new URLSearchParams({
-        destination_id: destination,
-        add_to_beginning: "true",
-        clear_other_waypoints: "false",
-      });
-      const response = await fetch(ESI_BASE + "/ui/autopilot/waypoint/?" + query, {
-        method: "POST", headers,
-      });
-      if (response.status !== 204) {
-        return json({ error: response.status >= 500 ? "waypoint_response_unknown" : "waypoint_failed",
-          accepted, upstream_status: response.status }, 502);
+// Only the private ChatGPT integration holds the matching signing key.
+// Signatures are scoped to this operation. Never grant access to the mail API.
+const NAV_PUBLIC = {"kty":"EC","x":"aunOrIwfryIqhaFSKAqfzfnkpiCh7CZlK20FVB3JpA8","y":"o2j3OotkUyU7YN2sYlZhSwnQS01Fu6ikBpdkly2nOhk","crv":"P-256"};
+function routeReply(obj, status = 200) {
+  return Response.json(obj, {status, headers:{"Cache-Control":"private, no-store"}});
+}
+export async function signedRoute(raw, signature, key = NAV_PUBLIC) {
+  try {
+    const publicKey = await crypto.subtle.importKey("jwk",key,{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+    const bytes = Uint8Array.from(atob(signature), c=>c.charCodeAt(0));
+    return await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},publicKey,bytes,
+      new TextEncoder().encode("eve-chat-route-v1\n"+raw));
+  } catch { return false; }
+}
+async function routeRequest(request, env, url) {
+  const chat = url.pathname === "/api/chat-route", locate = url.pathname === "/api/route-location";
+  const explicit = url.pathname === "/api/route-waypoints";
+  if (request.method !== (locate ? "GET" : "POST")) return text("Method not allowed",405);
+  if (!chat) {
+    const denied = requireApiKey(request,env);
+    if (denied) return denied;
+  }
+  try {
+    if (Number(request.headers.get("Content-Length")) > 4096) return text("Too large",413);
+    const raw = locate ? "" : await request.text();
+    if (raw.length > 4096) return text("Too large",413);
+    if (chat && !await signedRoute(raw,request.headers.get("X-Nav-Signature")))
+      return text("Unauthorized",401);
+    const body = locate ? {character:url.searchParams.get("character")} : JSON.parse(raw);
+    const character = routeCharacter(body.character ?? "MikeChong");
+    const faction = body.faction ?? "blood-raiders", count = body.count ?? 10;
+    const action = locate ? "locate" : explicit ? "explicit" : body.action;
+    if (!character || (!explicit && !locate && (!["preview","send"].includes(action) ||
+        !factions.includes(faction) || !Number.isInteger(count) || count<1 || count>30)) ||
+        (explicit && (!systemId(body.origin) || !Array.isArray(body.waypoints) ||
+          !body.waypoints.length || !body.waypoints.every(systemId))) ||
+        (chat && (!Number.isSafeInteger(body.time) || Math.abs(Date.now()-body.time)>60000 ||
+          !/^[0-9a-f-]{36}$/.test(body.nonce))))
+      return routeReply({error:"invalid_route",accepted:0},400);
+    const stub = env.ROUTE_GUARD.get(env.ROUTE_GUARD.idFromName(character));
+    return await stub.fetch("https://route.internal/",{method:"POST",body:JSON.stringify({
+      character, faction, count, action, nonce:chat ? body.nonce : null,
+      path:explicit ? [body.origin,...body.waypoints] : null
+    })});
+  } catch { return routeReply({error:"route_unavailable"},503); }
+}
+
+const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
+export class RouteGuard {
+  constructor(state, env) {
+    this.store = state.storage;
+    this.env = env;
+    this.busy = false;
+  }
+  async fetch(request) {
+    if (this.busy) return routeReply({error:"route_in_progress",accepted:0},409);
+    this.busy = true;
+    try {
+      const payload = await request.json();
+      if (payload.nonce) {
+        const now = Date.now();
+        const recent = (await this.store.get("nonces") || []).filter(x=>x.until>now);
+        if (recent.some(x=>x.id===payload.nonce)) return routeReply({error:"replay"},409);
+        await this.store.put("nonces",[...recent,{id:payload.nonce,until:now+125000}]);
       }
-      accepted++;
-    }
-    return json({ ok: true, accepted });
-  } catch {
-    return json({ error: "waypoint_response_unknown", accepted }, 502);
-  } finally {
-    routeWrites.delete(character);
+      return await this.execute(payload);
+    } catch { return routeReply({error:"route_unavailable"},503); }
+    finally { this.busy = false; }
+  }
+  async execute({character, faction, count, action, path}) {
+    let accepted = 0;
+    const fail = (error,status=502,extra={})=>routeReply({error,accepted,...extra},status);
+    const key = routeProfileKey(character);
+    const profile = await this.env.AUTH_STORE.get(key,"json");
+    if (!profile?.refreshToken) return fail("authorization_required",403);
+    const token = await tokenRequest(this.env,new URLSearchParams({
+      grant_type:"refresh_token",refresh_token:profile.refreshToken
+    }));
+    if (!token.ok && token.status !== 400 && token.status !== 401) return fail("sso_unavailable");
+    const identity = routeIdentity(token.access_token);
+    if (!token.ok || identity.character !== character || identity.characterId !== profile.characterId)
+      return fail("authorization_required",403);
+    if (token.refresh_token && token.refresh_token !== profile.refreshToken)
+      await this.env.AUTH_STORE.put(key,JSON.stringify({...profile,refreshToken:token.refresh_token}));
+    const headers = {Authorization:"Bearer "+token.access_token, "X-Compatibility-Date":"2025-12-16",
+      Accept:"application/json", "User-Agent":"chatgpt-eve navigation (github.com/samson8964/chatgpt-eve)"};
+    const locate = async()=>{
+      const res = await fetch(ESI_BASE+"/characters/"+profile.characterId+"/location/",
+        {headers,redirect:"error",signal:AbortSignal.timeout(8000)});
+      if (!res.ok) return null;
+      const id = (await res.json()).solar_system_id;
+      return systemId(id) ? id : null;
+    };
+    const origin = await locate();
+    if (!origin) return fail("location_failed");
+    const checked = Date.now();
+    if (action === "locate") return routeReply({ok:true,solar_system_id:origin});
+    if (path && path[0] !== origin) return fail("origin_mismatch",409);
+    let graph, jumps;
+    try {
+      [graph,jumps] = await Promise.all([loadMap(this.store),path ? null : traffic()]);
+    } catch { return fail("map_unavailable"); }
+    if (!graph[origin]) return fail("origin_not_highsec",409);
+    if (!path) path = plan(graph,origin,faction,count,jumps);
+    if (!path || !verify(graph,path)) return fail("no_safe_route",409);
+    const summary = {ok:true,located:true,jumps:path.length-1,verified:path.length-1,
+      highsec:true,scan_stops:jumps ? count : 0,traffic_available:!!jumps?.size,
+      signatures_verified:false,preferred:jumps ? path.slice(-count).filter(id=>graph[id].sec<=6).length : 0};
+    if (action === "preview") return routeReply({...summary,accepted:0});
+    // Bound upstream operations, never truncate a long route or skip transit systems.
+    if (path.length-1>36) return fail("too_many_hops",409);
+    const history = (await this.store.get("writes-v1") || []).filter(x=>x.until>Date.now());
+    const hash = async value=>btoa(String.fromCharCode(...new Uint8Array(
+      await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(value))))));
+    const route = await hash(path);
+    const intent = jumps ? await hash([origin,faction,count]) : route;
+    const previous = history.find(x=>x.intent===intent || x.route===route || x.pending);
+    if (previous) return fail(previous.pending ? "inspect_partial_route" : "duplicate_suppressed",
+      409,{previous_accepted:previous.accepted});
+    // Location can be cached by ESI for five seconds.
+    await wait(Math.max(0,checked+5500-Date.now()));
+    const current = await locate();
+    if (!current) return fail("location_failed");
+    if (current !== origin) return fail("origin_mismatch",409);
+    const record = {intent,route,pending:true,accepted:0,until:Date.now()+3600000};
+    history.push(record);
+    await this.store.put("writes-v1",history);
+    try {
+      // Preserve existing destinations; never clear the player's queue or retry a failed POST.
+      for (const destination of path.slice(1).reverse()) {
+        const query = new URLSearchParams({destination_id:destination,
+          add_to_beginning:"true",clear_other_waypoints:"false"});
+        const resp = await fetch(ESI_BASE+"/ui/autopilot/waypoint/?"+query,{
+          method:"POST",headers,redirect:"error",signal:AbortSignal.timeout(8000)
+        });
+        if (resp.status !== 204) {
+          if (!accepted && resp.status>=400 && resp.status<500)
+            await this.store.put("writes-v1",history.slice(0,-1));
+          return fail(resp.status>=500?"waypoint_response_unknown":"waypoint_failed",502,
+            {upstream_status:resp.status});
+        }
+        record.accepted = ++accepted;
+        await this.store.put("writes-v1",history);
+      }
+      record.pending = false;
+      record.until = Date.now()+1800000;
+      await this.store.put("writes-v1",history);
+      return routeReply({...summary,accepted,origin_rechecked:true});
+    } catch { return fail("waypoint_response_unknown"); }
   }
 }

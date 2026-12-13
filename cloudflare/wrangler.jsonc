@@ -22,5 +22,21 @@
     "logs": {
       "enabled": true
     }
-  }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROUTE_GUARD",
+        "class_name": "RouteGuard"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "route-guard-v1",
+      "new_sqlite_classes": [
+        "RouteGuard"
+      ]
+    }
+  ]
 }

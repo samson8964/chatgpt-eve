@@ -1,0 +1,35 @@
+{
+  "blood-raiders": [
+    "Aridia",
+    "Genesis",
+    "Kador",
+    "Khanid",
+    "Kor-Azor",
+    "The Bleak Lands"
+  ],
+  "guristas": [
+    "Black Rise",
+    "The Citadel",
+    "The Forge",
+    "Lonetrek"
+  ],
+  "angels": [
+    "Heimatar",
+    "Metropolis",
+    "Molden Heath"
+  ],
+  "serpentis": [
+    "Essence",
+    "Everyshore",
+    "Placid",
+    "Sinq Laison",
+    "Solitude",
+    "Verge Vendor"
+  ],
+  "sansha": [
+    "Derelik",
+    "Devoid",
+    "Domain",
+    "Tash-Murkon"
+  ]
+}

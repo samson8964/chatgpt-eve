@@ -7,7 +7,7 @@ Examples:
 
 The last example requires character consent at the project's /auth-route page
 and the existing EVE bridge credential. The Actions workflow uses the existing
-EVE_MAIL_API_KEY secret only for an explicit send. --summary publishes counts
+EVE_MAIL_API_KEY secret for location and send operations. --summary publishes counts
 only, since this repository's Actions logs can be seen publicly.
 """
 from __future__ import annotations
@@ -17,12 +17,14 @@ import gzip
 import json
 import math
 import os
+from pathlib import Path
 import sys
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 SDE = "https://sde.evetech.net/tranquility/latest/"
 ESI = "https://esi.evetech.net"
@@ -31,7 +33,8 @@ HEADERS = {
     "User-Agent": "chatgpt-eve route planner (github.com/samson8964/chatgpt-eve)",
     "X-Compatibility-Date": "2025-12-16",
 }
-BLOOD_RAIDER_REGIONS = ("Aridia", "Genesis", "Kador", "Khanid", "Kor-Azor", "The Bleak Lands")
+FACTIONS = json.loads((Path(__file__).resolve().parents[1] / "cloudflare" / "route_factions.json").read_text(encoding="utf-8"))
+BLOOD_RAIDER_REGIONS = FACTIONS["blood-raiders"]
 BEAM_WIDTH = 64
 
 
@@ -68,7 +71,8 @@ def fetch(url, *, body=None, token=None):
                 code = failure.get("error")
                 safe_code = code if code in {
                     "authorization_required", "location_failed", "origin_mismatch",
-                    "waypoint_failed", "waypoint_response_unknown",
+                    "waypoint_failed", "waypoint_response_unknown", "duplicate_suppressed",
+                    "inspect_partial_route", "too_many_hops", "no_safe_route", "map_unavailable",
                 } else "request_failed"
                 count = failure.get("accepted", 0)
                 if isinstance(count, int) and count >= 0:
@@ -82,14 +86,18 @@ def fetch(url, *, body=None, token=None):
         raise RouteError(f"Could not read {request.host}") from None
 
 
-def read_sde(file_name):
-    data, _ = fetch(SDE + file_name + ".jsonl")
+def read_sde(file_name, release):
+    data, _ = fetch(SDE.replace("latest/", release + "/") + file_name + ".jsonl")
     return [json.loads(row) for row in data.splitlines()]
 
 
 def read_map():
+    import re
+    release = json.loads(fetch(SDE)[0])["release"]
+    if not re.fullmatch(r"\d{8}T\d{6}Z", release):
+        raise RouteError("Invalid SDE release")
     with ThreadPoolExecutor(max_workers=3) as pool:
-        systems, gates, regions = pool.map(read_sde, ("mapSolarSystems", "mapStargates", "mapRegions"))
+        systems, gates, regions = pool.map(lambda name: read_sde(name, release), ("mapSolarSystems", "mapStargates", "mapRegions"))
     region_names = {row["regionID"]: row["name"]["en"] for row in regions}
     high_sec = {}
     for row in systems:
@@ -105,7 +113,7 @@ def read_map():
         source, dest = gate["solarSystemID"], gate["destination"]["solarSystemID"]
         if source in high_sec and dest in high_sec:
             adjacent[source].add(dest)
-    return high_sec, {system: sorted(adjacent[system]) for system in high_sec}
+    return high_sec, {system: sorted(n for n in adjacent[system] if system in adjacent[n]) for system in high_sec}
 
 
 def resolve(systems, name, *, summary=False):
@@ -150,14 +158,16 @@ def exact_route(graph, stops):
 
 def choose_scan_route(systems, graph, start, regions, count, jumps):
     parent, distance = origins_from(graph, start)
-    candidate_ids = {key for key in parent if systems[key].region.casefold() in regions}
+    candidate_ids = {key for key in parent if key != start and systems[key].region.casefold() in regions}
     if not candidate_ids:
         raise RouteError("No reachable high-sec system in the selected regions")
 
     def penalty(system_id):
         # Prefer 0.5/0.6 and quieter systems, while retaining the option to
         # cross a busier system to reach a useful cluster.
-        return min(jumps.get(system_id, 0), 300) + 50 * (systems[system_id].security > 0.6)
+        nearby = len(candidate_ids.intersection(graph[system_id]))
+        return (min(jumps.get(system_id, 45), 180) + 55 * (systems[system_id].security > 0.6)
+                + 7 * max(0, 4 - nearby))
 
     transit = {key: set(trace(parent, key)[:-1]) for key in candidate_ids}
     paths = [(80 * distance[key] + penalty(key), (key,)) for key in candidate_ids]
@@ -177,16 +187,30 @@ def choose_scan_route(systems, graph, start, regions, count, jumps):
     return trace(parent, scan[0])[:-1] + list(scan), list(scan)
 
 
+def bridge_key():
+    credential = os.environ.get("EVE_MAIL_API_KEY")
+    if not credential and sys.platform == "win32":
+        from v4.local_bridge_auth import get_bridge_key
+        credential = get_bridge_key()
+    if not credential:
+        raise RouteError("EVE bridge credential unavailable")
+    return credential
+
+
+def current_location(character):
+    query = urlencode({"character": character})
+    data, _ = fetch(BRIDGE + "/api/route-location?" + query, token=bridge_key())
+    result = json.loads(data)
+    system_id = result.get("solar_system_id")
+    if not result.get("ok") or not isinstance(system_id, int):
+        raise RouteError("Could not verify current EVE location")
+    return str(system_id)
+
+
 def publish(start, waypoints, character):
     if not waypoints or len(set([start, *waypoints])) != len(waypoints) + 1:
         raise RouteError("Send requires a route with at least one jump and no repeated systems")
-    credential = os.environ.get("EVE_MAIL_API_KEY")
-    if not credential:
-        if sys.platform == "win32":
-            from v4.local_bridge_auth import get_bridge_key
-            credential = get_bridge_key()
-    if not credential:
-        raise RouteError("EVE bridge credential unavailable")
+    credential = bridge_key()
     body = {"character": character, "origin": start, "waypoints": waypoints}
     data, _ = fetch(BRIDGE + "/api/route-waypoints", body=body, token=credential)
     result = json.loads(data)
@@ -197,19 +221,22 @@ def publish(start, waypoints, character):
 
 def run(args):
     systems, graph = read_map()
-    start = resolve(systems, args.start, summary=args.summary)
+    start = resolve(systems, args.start or current_location(args.character), summary=args.summary)
     traffic_at = None
     if args.via:
         stops = [resolve(systems, name, summary=args.summary) for name in args.via]
         route = exact_route(graph, [start, *stops])
         scan = []
     else:
-        regions = args.region or BLOOD_RAIDER_REGIONS
+        regions = args.region or FACTIONS[args.faction or "blood-raiders"]
         traffic, traffic_at = fetch(ESI + "/universe/system_jumps/")
         jumps = {item["system_id"]: item["ship_jumps"] for item in json.loads(traffic)}
         route, scan = choose_scan_route(
             systems, graph, start, {name.casefold() for name in regions}, args.stops, jumps,
         )
+    if any(systems[a].security < 0.5 or systems[b].security < 0.5 or
+           b not in graph[a] or a not in graph[b] for a, b in zip(route, route[1:])):
+        raise RouteError("High-sec gate verification failed")
     result = {"jumps": len(route) - 1, "scan_stops": len(scan), "esi_acknowledged": 0}
     if traffic_at:
         result["traffic_snapshot"] = traffic_at
@@ -223,18 +250,18 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--start", required=True, help="Current system, in English, Simplified Chinese, or EVE ID")
-    mode = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument("--start", help="Current system, or omit to read the authorized character location")
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--via", nargs="+", metavar="SYSTEM", help="Visit the listed systems in order")
     mode.add_argument("--region", nargs="+", metavar="REGION", help="Search these English region names")
-    mode.add_argument("--faction", choices=["blood-raiders"], help="Search the supported faction's regions")
+    mode.add_argument("--faction", choices=sorted(FACTIONS), help="Search the supported faction's regions")
     parser.add_argument("--stops", type=int, default=10)
-    parser.add_argument("--character")
+    parser.add_argument("--character", default="MikeChong")
     parser.add_argument("--send", action="store_true")
     parser.add_argument("--summary", action="store_true", help="Omit system names and IDs from output")
     args = parser.parse_args()
-    if args.stops < 2:
-        parser.error("--stops must be at least 2")
+    if not 1 <= args.stops <= 30:
+        parser.error("--stops must be between 1 and 30")
     if args.send and not args.character:
         parser.error("--send needs --character")
     try:
