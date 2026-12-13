@@ -1,0 +1,36 @@
+name: Navigation safety
+on:
+  pull_request:
+    paths:
+      - 'cloudflare/route*'
+      - 'cloudflare/worker_mail_sender.js'
+      - 'v4/eve_route.py'
+      - '.github/workflows/route-checks.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test cloudflare/route.test.mjs
+      - name: Verify current SDE map without character data
+        run: |
+          node --input-type=module <<'JS'
+          import {loadMap,plan,verify,factions} from "./cloudflare/route_plan.mjs";
+          import assert from "node:assert/strict";
+          const graph=await loadMap(new Map());
+          for(const f of factions){
+            const route=plan(graph,30000142,f,10,new Map());
+            assert.ok(route && verify(graph,route));
+            console.log(f,"passed");
+          }
+          JS
+      - run: python -m v4.eve_route --summary --start Jita --faction guristas
+      - run: npx --yes wrangler@latest deploy --config cloudflare/wrangler.jsonc --strict --dry-run
