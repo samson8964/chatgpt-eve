@@ -838,12 +838,13 @@ async function routeRequest(request, env, url) {
         (chat && (!Number.isSafeInteger(body.time) || Math.abs(Date.now()-body.time)>60000 ||
           !/^[0-9a-f-]{36}$/.test(body.nonce))))
       return routeReply({error:"invalid_route",accepted:0},400);
+    if (!env.ROUTE_GUARD) return routeReply({error:"guard_missing"},503);
     const stub = env.ROUTE_GUARD.get(env.ROUTE_GUARD.idFromName(character));
     return await stub.fetch("https://route.internal/",{method:"POST",body:JSON.stringify({
       character, faction, count, action, nonce:chat ? body.nonce : null,
       path:explicit ? [body.origin,...body.waypoints] : null
     })});
-  } catch { return routeReply({error:"route_unavailable"},503); }
+  } catch { return routeReply({error:"guard_unavailable"},503); }
 }
 
 const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
@@ -856,6 +857,7 @@ export class RouteGuard {
   async fetch(request) {
     if (this.busy) return routeReply({error:"route_in_progress",accepted:0},409);
     this.busy = true;
+    this.stage = "guard_storage";
     try {
       const payload = await request.json();
       if (payload.nonce) {
@@ -865,15 +867,17 @@ export class RouteGuard {
         await this.store.put("nonces",[...recent,{id:payload.nonce,until:now+125000}]);
       }
       return await this.execute(payload);
-    } catch { return routeReply({error:"route_unavailable"},503); }
+    } catch { return routeReply({error:this.stage},503); }
     finally { this.busy = false; }
   }
   async execute({character, faction, count, action, path}) {
     let accepted = 0;
     const fail = (error,status=502,extra={})=>routeReply({error,accepted,...extra},status);
     const key = routeProfileKey(character);
+    this.stage = "profile_unavailable";
     const profile = await this.env.AUTH_STORE.get(key,"json");
     if (!profile?.refreshToken) return fail("authorization_required",403);
+    this.stage = "sso_unavailable";
     const token = await tokenRequest(this.env,new URLSearchParams({
       grant_type:"refresh_token",refresh_token:profile.refreshToken
     }));
@@ -886,6 +890,7 @@ export class RouteGuard {
     const headers = {Authorization:"Bearer "+token.access_token, "X-Compatibility-Date":"2025-12-16",
       Accept:"application/json", "User-Agent":"chatgpt-eve navigation (github.com/samson8964/chatgpt-eve)"};
     const locate = async()=>{
+      this.stage = "location_failed";
       const res = await fetch(ESI_BASE+"/characters/"+profile.characterId+"/location/",
         {headers,redirect:"error",signal:AbortSignal.timeout(8000)});
       if (!res.ok) return null;
@@ -897,6 +902,7 @@ export class RouteGuard {
     const checked = Date.now();
     if (action === "locate") return routeReply({ok:true,solar_system_id:origin});
     if (path && path[0] !== origin) return fail("origin_mismatch",409);
+    this.stage = "map_unavailable";
     let graph, jumps;
     try {
       [graph,jumps] = await Promise.all([loadMap(this.store),path ? null : traffic()]);
@@ -910,6 +916,7 @@ export class RouteGuard {
     if (action === "preview") return routeReply({...summary,accepted:0});
     // Bound upstream operations, never truncate a long route or skip transit systems.
     if (path.length-1>36) return fail("too_many_hops",409);
+    this.stage = "guard_storage";
     const history = (await this.store.get("writes-v1") || []).filter(x=>x.until>Date.now());
     const hash = async value=>btoa(String.fromCharCode(...new Uint8Array(
       await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(value))))));
@@ -923,6 +930,7 @@ export class RouteGuard {
     const current = await locate();
     if (!current) return fail("location_failed");
     if (current !== origin) return fail("origin_mismatch",409);
+    this.stage = "guard_storage";
     const record = {intent,route,pending:true,accepted:0,until:Date.now()+3600000};
     history.push(record);
     await this.store.put("writes-v1",history);

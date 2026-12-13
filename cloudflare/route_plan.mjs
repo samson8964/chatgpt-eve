@@ -12,13 +12,15 @@ async function read(url) {
 }
 async function rows(base, name, consume) {
   const response = await read(base + name + ".jsonl");
-  const stream = response.body.pipeThrough(new TextDecoderStream());
+  const decoder = new TextDecoder();
   let tail = "";
-  for await (const chunk of stream) {
+  for await (const bytes of response.body) {
+    const chunk = decoder.decode(bytes, {stream:true});
     const lines = (tail + chunk).split("\n");
     tail = lines.pop();
     for (const line of lines) if (line) consume(JSON.parse(line));
   }
+  tail += decoder.decode();
   if (tail.trim()) consume(JSON.parse(tail));
 }
 
