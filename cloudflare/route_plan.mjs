@@ -111,3 +111,84 @@ export function plan(graph, start, faction, count, jumps) {
   }
   return beam.sort((a,b)=>a.score-b.score)[0]?.path ?? null;
 }
+
+
+// A loop is an ordered, non-repeating chain with a direct return gate from
+// its final system to its first scan system. The origin/approach need not be
+// part of the loop. Never enqueue the first system a second time.
+export function verifyLoop(graph, path, loopStart) {
+  if (!verify(graph,path) || !Number.isInteger(loopStart) ||
+      loopStart < 0 || path.length-loopStart < 3) return false;
+  const a=path[loopStart], b=path.at(-1);
+  return graph[a].gates.includes(b) && graph[b].gates.includes(a);
+}
+
+export function planLoop(graph, start, faction, count, jumps) {
+  if (!graph[start] || !factions.includes(faction) ||
+      !Number.isInteger(count) || count<3 || count>30) return null;
+  const target=id=>regions[faction].includes(graph[id]?.region);
+  const cost=id=>(graph[id].sec>6 ? 70 : 0) +
+    Math.min(180,jumps.get(id) ?? 45) +
+    7*Math.max(0,4-graph[id].gates.filter(target).length);
+  const queue=[start], approaches=new Map([[start,[start]]]);
+  for(let i=0;i<queue.length;i++){
+    const id=queue[i];
+    for(const n of graph[id].gates) if(!approaches.has(n)){
+      approaches.set(n,[...approaches.get(id),n]); queue.push(n);
+    }
+  }
+  // The current write guard caps the entire route at 36 jumps.
+  const seeds=queue.filter(id=>target(id) &&
+      approaches.get(id).length-1 + count-(id===start?0:1)<=36)
+    .sort((a,b)=>(120*(approaches.get(a).length-1)+cost(a))-
+                  (120*(approaches.get(b).length-1)+cost(b)) || a-b);
+  let best=null;
+  // Bounded heuristic, not a proof of global optimality. Prefer nearby,
+  // quiet scan seeds; never substitute an open chain if no loop is found.
+  for(const first of seeds.slice(0,80)){
+    const approach=approaches.get(first), banned=new Set(approach.slice(0,-1));
+    const allowed=id=>target(id) && !banned.has(id);
+    const size=count+(first===start?1:0);
+    const back=new Map([[first,0]]), pending=[first];
+    for(let i=0;i<pending.length;i++){
+      const id=pending[i];
+      for(const n of graph[id].gates) if(allowed(n) && !back.has(n)){
+        back.set(n,back.get(id)+1); pending.push(n);
+      }
+    }
+    if(back.size<size || graph[first].gates.filter(allowed).length<2) continue;
+    let beam=[{ring:[first],score:120*(approach.length-1)+
+      (first===start?0:cost(first))}];
+    for(let k=1;k<size && beam.length;k++){
+      const next=[];
+      for(const item of beam){
+        const last=item.ring.at(-1);
+        for(const n of graph[last].gates){
+          if(!allowed(n) || item.ring.includes(n)) continue;
+          const remaining=size-1-k;
+          if((back.get(n)??Infinity)>remaining+1) continue;
+          if(!remaining && !graph[n].gates.includes(first)) continue;
+          // Leave at least one unused neighbor of the first node for closure.
+          if(remaining && !graph[first].gates.some(x=>allowed(x) &&
+              x!==n && !item.ring.includes(x))) continue;
+          next.push({ring:[...item.ring,n],score:item.score+cost(n)});
+        }
+      }
+      const ends=new Map();
+      beam=[];
+      for(const item of next.sort((a,b)=>a.score-b.score)){
+        const key=item.ring.at(-1)+":"+item.ring[1];
+        if((ends.get(key)||0)>=5) continue;
+        ends.set(key,(ends.get(key)||0)+1); beam.push(item);
+        if(beam.length>=128) break;
+      }
+    }
+    for(const item of beam){
+      if(item.ring.length!==size) continue;
+      const path=[...approach.slice(0,-1),...item.ring], loopStart=approach.length-1;
+      if(path.length-1>36 || !verifyLoop(graph,path,loopStart)) continue;
+      if(!best || item.score<best.score) best={path,loopStart,score:item.score};
+    }
+  }
+  return best;
+}
