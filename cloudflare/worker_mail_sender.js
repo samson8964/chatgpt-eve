@@ -797,7 +797,7 @@ async function handleRouteCallback(url, env) {
   }
 }
 
-import { systemId, factions, loadMap, traffic, plan, verify } from "./route_plan.mjs";
+import { systemId, factions, loadMap, traffic, plan, verify, planLoop, verifyLoop } from "./route_plan.mjs";
 
 // Only the private ChatGPT integration holds the matching signing key.
 // Signatures are scoped to this operation. Never grant access to the mail API.
@@ -831,8 +831,10 @@ async function routeRequest(request, env, url) {
     const character = routeCharacter(body.character ?? "MikeChong");
     const faction = body.faction ?? "blood-raiders", count = body.count ?? 10;
     const action = locate ? "locate" : explicit ? "explicit" : body.action;
+    const loop = body.loop ?? false;
     if (!character || (!explicit && !locate && (!["preview","send"].includes(action) ||
-        !factions.includes(faction) || !Number.isInteger(count) || count<1 || count>30)) ||
+        !factions.includes(faction) || !Number.isInteger(count) || count<1 || count>30 ||
+        typeof loop !== "boolean" || (loop && count<3))) ||
         (explicit && (!systemId(body.origin) || !Array.isArray(body.waypoints) ||
           !body.waypoints.length || !body.waypoints.every(systemId))) ||
         (chat && (!Number.isSafeInteger(body.time) || Math.abs(Date.now()-body.time)>60000 ||
@@ -841,7 +843,7 @@ async function routeRequest(request, env, url) {
     if (!env.ROUTE_GUARD) return routeReply({error:"guard_missing"},503);
     const stub = env.ROUTE_GUARD.get(env.ROUTE_GUARD.idFromName(character));
     return await stub.fetch("https://route.internal/",{method:"POST",body:JSON.stringify({
-      character, faction, count, action, nonce:chat ? body.nonce : null,
+      character, faction, count, action, loop:!locate && !explicit && loop, nonce:chat ? body.nonce : null,
       path:explicit ? [body.origin,...body.waypoints] : null
     })});
   } catch { return routeReply({error:"guard_unavailable"},503); }
@@ -870,7 +872,7 @@ export class RouteGuard {
     } catch { return routeReply({error:this.stage},503); }
     finally { this.busy = false; }
   }
-  async execute({character, faction, count, action, path}) {
+  async execute({character, faction, count, action, path, loop=false}) {
     let accepted = 0;
     const fail = (error,status=502,extra={})=>routeReply({error,accepted,...extra},status);
     const key = routeProfileKey(character);
@@ -908,11 +910,19 @@ export class RouteGuard {
       [graph,jumps] = await Promise.all([loadMap(this.store),path ? null : traffic()]);
     } catch { return fail("map_unavailable"); }
     if (!graph[origin]) return fail("origin_not_highsec",409);
-    if (!path) path = plan(graph,origin,faction,count,jumps);
-    if (!path || !verify(graph,path)) return fail("no_safe_route",409);
+    let loopStart = null;
+    if (!path && loop) {
+      const candidate = planLoop(graph,origin,faction,count,jumps);
+      path = candidate?.path;
+      loopStart = candidate?.loopStart;
+    } else if (!path) path = plan(graph,origin,faction,count,jumps);
+    if (!path || !verify(graph,path) || (loop && !verifyLoop(graph,path,loopStart)))
+      return fail("no_safe_route",409);
     const summary = {ok:true,located:true,jumps:path.length-1,verified:path.length-1,
       highsec:true,scan_stops:jumps ? count : 0,traffic_available:!!jumps?.size,
-      signatures_verified:false,preferred:jumps ? path.slice(-count).filter(id=>graph[id].sec<=6).length : 0};
+      signatures_verified:false,preferred:jumps ? path.slice(-count).filter(id=>graph[id].sec<=6).length : 0,
+      loop_verified:loop, loop_stops:loop ? path.length-loopStart : 0,
+      return_gate_verified:loop, return_jumps:loop ? 1 : null};
     if (action === "preview") return routeReply({...summary,accepted:0});
     // Bound upstream operations, never truncate a long route or skip transit systems.
     if (path.length-1>36) return fail("too_many_hops",409);
@@ -921,7 +931,7 @@ export class RouteGuard {
     const hash = async value=>btoa(String.fromCharCode(...new Uint8Array(
       await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(value))))));
     const route = await hash(path);
-    const intent = jumps ? await hash([origin,faction,count]) : route;
+    const intent = jumps ? await hash(loop ? [origin,faction,count,true] : [origin,faction,count]) : route;
     const previous = history.find(x=>x.intent===intent || x.route===route || x.pending);
     if (previous) return fail(previous.pending ? "inspect_partial_route" : "duplicate_suppressed",
       409,{previous_accepted:previous.accepted});
