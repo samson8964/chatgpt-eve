@@ -107,3 +107,6 @@ test('partial writes stay blocked after restart',async t=>{
   assert.equal((await run()).error,'inspect_partial_route');
   assert.equal(calls.length,2);
 });
+
+// Include the loop regression suite in the existing deployment test gate.
+import '../tests/route_loop.test.mjs';
