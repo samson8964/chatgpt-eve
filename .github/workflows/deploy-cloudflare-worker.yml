@@ -182,4 +182,25 @@ jobs:
           assert summary["ok"] and summary["verified"]==summary["jumps"] and summary["highsec"]
           assert summary["accepted"]==0 and summary["scan_stops"]==10
           print("route_preview=verified","traffic_available",bool(summary.get("traffic_available")))
+          # A valid preview must verify the direct return gate. No EVE writes here.
+          request=urllib.request.Request(root+"route-plan",data=b'{"action":"preview","faction":"blood-raiders","count":30,"loop":true}',headers=headers)
+          try:
+              with urllib.request.urlopen(request,timeout=100) as response:
+                  loop=json.load(response)
+          except urllib.error.HTTPError as exc:
+              try:
+                  reason=json.load(exc).get("error")
+              except Exception:
+                  reason=None
+              if exc.code==409 and reason=="no_safe_route":
+                  print("loop_preview=no_safe_route; no closed route verified for this origin")
+              else:
+                  print("loop_preview=failed",exc.code)
+                  raise SystemExit(1)
+          else:
+              assert loop.get("ok") and loop.get("highsec") and loop.get("accepted")==0
+              assert loop.get("loop_verified") and loop.get("return_gate_verified") and loop.get("return_jumps")==1
+              assert loop["verified"]==loop["jumps"] and loop["scan_stops"]==30
+              assert loop["loop_stops"]>=30 and loop["jumps"]<=36
+              print("loop_preview=verified", "scan_stops",loop["scan_stops"],"jumps",loop["jumps"],"preferred",loop["preferred"],"traffic_available",bool(loop.get("traffic_available")))
           PY
