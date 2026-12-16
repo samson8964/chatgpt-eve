@@ -1,4 +1,4 @@
-import baseWorker from "./worker.js";
+import baseWorker, { isLadyOpenCallback } from "./worker.js";
 
 const SSO_AUTHORIZE = "https://login.eveonline.com/v2/oauth/authorize";
 const SSO_TOKEN = "https://login.eveonline.com/v2/oauth/token";
@@ -42,6 +42,7 @@ export default {
     if (url.pathname === "/api/trade-data") return handleTradeData(request, env);
 
     if (url.pathname === "/callback") {
+      if (isLadyOpenCallback(request)) return baseWorker.fetch(request, env);
       const cookies = parseCookies(request.headers.get("Cookie") || "");
       if (cookies[ROUTE_COOKIE] && cookies[ROUTE_COOKIE] === url.searchParams.get("state")) {
         return handleRouteCallback(url, env);

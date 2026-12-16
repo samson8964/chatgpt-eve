@@ -3,6 +3,12 @@ const SSO_TOKEN = "https://login.eveonline.com/v2/oauth/token";
 const ESI_BASE = "https://esi.evetech.net/latest";
 const ESI_SKILLS_BASE = "https://esi.evetech.net/v4";
 const SCOPE = "esi-ui.open_window.v1 esi-mail.send_mail.v1 esi-skills.read_skills.v1 esi-markets.structure_markets.v1";
+const OPEN_WINDOW_SCOPE = "esi-ui.open_window.v1";
+const LADY_OPEN_COOKIE = "eve_lady_open_state";
+const LADY_OPEN_KEY = "lady_open_grant_v1";
+const LADY_OPEN_CACHE = "https://eve-contract-opener.internal/lady-open-access-token";
+let ladyOpenRefreshInFlight = null;
+let ladyOpenMemory = null;
 const ACCESS_TOKEN_CACHE_KEY = "https://eve-contract-opener.internal/access-token";
 const CJ_MARKET_SCOPE = "esi-markets.structure_markets.v1 esi-wallet.read_character_wallet.v1 esi-markets.read_character_orders.v1 esi-contracts.read_character_contracts.v1 esi-assets.read_assets.v1";
 const CJ_ACCESS_TOKEN_CACHE_KEY = "https://eve-contract-opener.internal/cj-market-access-token";
@@ -45,6 +51,7 @@ export default {
       const banestarHasToken = Boolean(await env.AUTH_STORE.get("banestar_refresh_token"));
       const banestarName = await env.AUTH_STORE.get("banestar_character_name");
       const banestarId = await env.AUTH_STORE.get("banestar_character_id");
+      const ladyGrant = await readLadyOpenGrant(env);
       return html(`<!doctype html><meta charset="utf-8"><title>EVE Contract Opener</title>
         <style>body{font:16px system-ui;max-width:760px;margin:48px auto;padding:0 20px;line-height:1.65}code{background:#eee;padding:2px 6px;border-radius:5px}</style>
         <h1>EVE Contract Opener</h1>
@@ -58,6 +65,7 @@ export default {
         <p>DC接口使用 <code>auth_profile=dc</code>；用于O4T-Z5 Prime正式V3扫描与TCAG-3影子研究，不影响4-H、C-J6MT和邮件角色。</p>
         <p>74L2-U BANESTAR 专用市场授权：<b>${banestarHasToken ? "已授权" : "尚未授权"}</b>${banestarName ? ` · ${escapeHtml(banestarName)} (${escapeHtml(banestarId || "")})` : ""} · <a href="/auth-banestar">授权/更换</a></p>
         <p>74L2-U 专用接口使用 <code>auth_profile=banestar</code>，独立于其他市场和邮件授权。</p>
+        <p>双角色开窗：Arb Hunter（沿用主授权） · LadyGuaGua（${ladyGrant ? "已保存独立授权" : "尚未授权"}） · <a href="/auth-open-lady">授权 LadyGuaGua</a></p>
         <p>打开合同：<code>/c/合同ID</code></p>
         <p>打开市场：<code>/m/物品Type ID</code></p>
         <p><a href="/auth">重新授权角色</a> · <a href="/logout">清除授权</a></p>`);
@@ -69,6 +77,10 @@ export default {
       await Promise.all(["refresh_token","character_id","character_name"].map(k => env.AUTH_STORE.delete(k)));
       return html("<!doctype html><meta charset='utf-8'><h2>已清除 EVE 授权。</h2><p><a href='/'>返回</a></p>");
     }
+    if (url.pathname === "/auth-open-lady") {
+      if (request.method !== "GET") return text("Method not allowed", 405);
+      return startLadyOpenAuth(env);
+    }
     if (url.pathname === "/auth") return startAuth(env, null);
     if (url.pathname === "/auth-cj") return startCjAuth(env);
     if (url.pathname === "/logout-cj") return logoutCjAuth(env);
@@ -77,6 +89,9 @@ export default {
     if (url.pathname === "/logout-dc") return logoutDcAuth(env);
     if (url.pathname === "/callback") {
       const cookies = parseCookies(request.headers.get("Cookie") || "");
+      if (cookies[LADY_OPEN_COOKIE] && cookies[LADY_OPEN_COOKIE] === url.searchParams.get("state")) {
+        return handleLadyOpenCallback(request, env, cookies);
+      }
       if (cookies.eve_banestar_state) return handleBanestarCallback(request, env, cookies);
       if (cookies.eve_dc_state) return handleDcCallback(request, env, cookies);
       if (cookies.eve_cj_state) return handleCjCallback(request, env, cookies);
@@ -496,10 +511,149 @@ async function handleStructureSearch(request, env) {
   }
 }
 
+// UI-only grant for LadyGuaGua is deliberately separate from main/DC/mail/route.
+export function isLadyOpenCallback(request) {
+  const url = new URL(request.url);
+  const state = parseCookies(request.headers.get("Cookie") || "")[LADY_OPEN_COOKIE];
+  return url.pathname === "/callback" && Boolean(state) && state === url.searchParams.get("state");
+}
+
+function openClaims(token, expectedName, expectedId = null) {
+  const claims = decodeJwtClaims(token || "");
+  const id = String(claims.sub || "").match(/^CHARACTER:EVE:(\d+)$/i)?.[1];
+  const rawScope = claims.scp ?? claims.scope ?? [];
+  const scopes = Array.isArray(rawScope) ? rawScope : String(rawScope).split(/\s+/);
+  if (!id || String(claims.name || "").toLowerCase() !== expectedName.toLowerCase()
+      || (expectedId !== null && id !== String(expectedId)) || !scopes.includes(OPEN_WINDOW_SCOPE)
+      || Number(claims.exp || 0) <= Math.floor(Date.now() / 1000) + 5) return null;
+  return { id, exp: Number(claims.exp) };
+}
+
+async function readLadyOpenGrant(env) {
+  try {
+    const grant = JSON.parse(await env.AUTH_STORE.get(LADY_OPEN_KEY) || "null");
+    return grant && /^\d+$/.test(String(grant.id)) && typeof grant.refresh_token === "string"
+      && grant.refresh_token ? grant : null;
+  } catch { return null; }
+}
+
+function startLadyOpenAuth(env) {
+  const state = randomHex(24);
+  const authUrl = new URL(SSO_AUTHORIZE);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("client_id", env.EVE_CLIENT_ID);
+  authUrl.searchParams.set("redirect_uri", env.EVE_REDIRECT_URI);
+  authUrl.searchParams.set("scope", OPEN_WINDOW_SCOPE);
+  authUrl.searchParams.set("state", state);
+  const headers = new Headers({ Location: authUrl.toString(), "Cache-Control": "no-store" });
+  headers.append("Set-Cookie", cookie(LADY_OPEN_COOKIE, state, 600));
+  return new Response(null, { status: 302, headers });
+}
+
+async function handleLadyOpenCallback(request, env, cookies) {
+  const url = new URL(request.url);
+  const headers = new Headers({ "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  headers.append("Set-Cookie", expiredCookie(LADY_OPEN_COOKIE));
+  const reply = (body, status) => new Response(`<!doctype html><meta charset="utf-8">${body}`, { status, headers });
+  const code = url.searchParams.get("code");
+  if (!code || !cookies[LADY_OPEN_COOKIE] || url.searchParams.get("state") !== cookies[LADY_OPEN_COOKIE])
+    return reply("<h2>授权未完成</h2><p><a href='/auth-open-lady'>重试</a></p>", 400);
+  let result;
+  try { result = await tokenRequest(env, new URLSearchParams({ grant_type: "authorization_code", code })); }
+  catch { return reply("<h2>授权交换失败，请稍后重试。</h2>", 502); }
+  const claims = result.ok && openClaims(result.access_token, "LadyGuaGua");
+  if (!claims || !result.refresh_token)
+    return reply("<h2>未保存授权</h2><p>请选择 LadyGuaGua 并允许打开窗口权限。</p><a href='/auth-open-lady'>重试</a>", 400);
+  try {
+    await env.AUTH_STORE.put(LADY_OPEN_KEY, JSON.stringify({ id: claims.id, refresh_token: result.refresh_token }));
+  } catch { return reply("<h2>授权保存失败，请稍后重试。</h2>", 503); }
+  await rememberLadyOpen(result.access_token, claims, result.refresh_token);
+  return reply("<h2>LadyGuaGua 已授权</h2><p>只增加打开窗口权限，原角色授权不受影响。现在重新点击捡漏邮件测试。</p><a href='/'>返回状态页</a>", 200);
+}
+
+async function rememberLadyOpen(token, claims, grantVersion) {
+  // Bind cache contents to the stored grant, never use an old grant's token.
+  // A hash is sufficient for comparison; raw refresh tokens stay in KV only.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(grantVersion));
+  const version = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  const entry = { access_token: token, id: claims.id, exp: claims.exp, version };
+  ladyOpenMemory = entry;
+  try {
+    await caches.default.put(LADY_OPEN_CACHE, new Response(JSON.stringify(entry), {
+      headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${Math.max(1, claims.exp - Math.floor(Date.now()/1000) - 60)}` },
+    }));
+  } catch { /* isolate memory or the next refresh remains available */ }
+}
+async function getLadyOpenToken(env) {
+  const grant = await readLadyOpenGrant(env);
+  if (!grant) return { ok: false, reason: "尚未授权 LadyGuaGua" };
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(grant.refresh_token));
+  const version = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  const valid = data => data?.version === version && data.id === grant.id
+    && Number(data.exp) > Math.floor(Date.now()/1000) + 60
+    && openClaims(data.access_token, "LadyGuaGua", grant.id);
+  if (valid(ladyOpenMemory)) return { ok: true, access_token: ladyOpenMemory.access_token };
+  try {
+    const cached = await caches.default.match(LADY_OPEN_CACHE);
+    const data = cached && await cached.json();
+    if (valid(data)) {
+      ladyOpenMemory = data;
+      return { ok: true, access_token: data.access_token };
+    }
+  } catch { /* fall back to refresh */ }
+  // Avoid concurrent refreshes in the same isolate. A changed grant must not reuse
+  // an in-flight request for the previous version.
+  if (ladyOpenRefreshInFlight?.version === version) return ladyOpenRefreshInFlight.promise;
+  const pending = { version, promise: (async () => {
+    const result = await tokenRequest(env, new URLSearchParams({ grant_type: "refresh_token", refresh_token: grant.refresh_token }));
+    const claims = result.ok && openClaims(result.access_token, "LadyGuaGua", grant.id);
+    if (!claims) return { ok: false, reason: "LadyGuaGua 授权失效或角色不匹配" };
+    const next = result.refresh_token || grant.refresh_token;
+    if (next !== grant.refresh_token) {
+      const current = await readLadyOpenGrant(env);
+      if (current?.refresh_token !== grant.refresh_token) return { ok: false, reason: "授权已变化，请重新点击" };
+      await env.AUTH_STORE.put(LADY_OPEN_KEY, JSON.stringify({ id: claims.id, refresh_token: next }));
+    }
+    await rememberLadyOpen(result.access_token, claims, next);
+    return { ok: true, access_token: result.access_token };
+  })() };
+  ladyOpenRefreshInFlight = pending;
+  try { return await pending.promise; }
+  finally { if (ladyOpenRefreshInFlight === pending) ladyOpenRefreshInFlight = null; }
+}
+
+async function sendOpenFor(name, tokenFn, endpoint) {
+  try {
+    const token = await tokenFn();
+    if (!token.ok) return { name, status: null, message: token.reason || "授权不可用，请重新授权" };
+    if (!openClaims(token.access_token, name)) return { name, status: null, message: "授权角色或权限不匹配" };
+    const response = await fetch(endpoint, {
+      method: "POST", redirect: "manual",
+      headers: { Authorization: `Bearer ${token.access_token}`, Accept: "application/json" },
+    });
+    return { name, status: response.status, message: response.status === 204
+      ? "ESI 已接收开窗请求（请在客户端确认）" : `开窗失败：HTTP ${response.status}` };
+  } catch { return { name, status: null, message: "请求异常，请稍后重试" }; }
+}
+
 async function handleOpen(env, action) {
-  const token = await getFreshToken(env);
-  if (!token.ok) return startAuth(env, action);
-  return openInEve(token.access_token, action);
+  const [kind, rawId] = action.split(":", 2);
+  if (!["market", "contract"].includes(kind) || !/^\d+$/.test(rawId || "")) return text("Invalid action", 400);
+  const endpoint = kind === "contract"
+    ? `${ESI_BASE}/ui/openwindow/contract/?datasource=tranquility&contract_id=${rawId}`
+    : `${ESI_BASE}/ui/openwindow/marketdetails/?datasource=tranquility&type_id=${rawId}`;
+  const results = await Promise.all([
+    sendOpenFor("Arb Hunter", () => getFreshToken(env), endpoint),
+    sendOpenFor("LadyGuaGua", () => getLadyOpenToken(env), endpoint),
+  ]);
+  const accepted = results.filter(r => r.status === 204).length;
+  const title = accepted === 2 ? "两个角色的开窗请求均已接收" : accepted === 1 ? "部分开窗请求已接收" : "开窗请求未成功";
+  const rows = results.map((r, i) => `<li><b>${escapeHtml(r.name)}</b>：${escapeHtml(r.message)}${r.status === 204 ? "" :
+    r.status === 401 || r.status === 403 || r.status === null ? ` · <a href="${i === 0 ? "/auth" : "/auth-open-lady"}">授权/检查授权</a>` : ""}</li>`).join("");
+  return new Response(`<!doctype html><meta charset="utf-8"><title>EVE 双角色开窗</title><h2>${title}</h2>
+    <p>${kind === "contract" ? "合同" : "市场"} ${rawId}</p><ul>${rows}</ul>
+    <p>角色必须在线。ESI 接收不等于游戏画面已弹出。</p><p><a href="/">查看授权状态</a></p>`,
+    { status: accepted ? 200 : 502, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 }
 
 async function handleSendMail(request, env) {
